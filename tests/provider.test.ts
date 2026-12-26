@@ -3,9 +3,12 @@ import { expect, it, vi } from "vitest";
 import {
 	type ChatCompletionsConfig,
 	ChatCompletionsProvider,
+	collectModelResponse,
+	createMediaService,
 	type ModelRequest,
 	type ModelStreamEvent,
 	parseSSE,
+	ResponsesProvider,
 	ThinkTagParser,
 } from "../src/index.js";
 
@@ -498,3 +501,574 @@ it.each(["   ", "-1", "invalid", "0x10", "2020-01-01"])(
 		expect(vi.mocked(delay).mock.calls.map((args) => args[0])).toEqual([3, 6]);
 	},
 );
+
+const base = {
+	model: "test",
+	baseUrl: "https://host/api/v1",
+	retryBaseDelayMs: 0,
+};
+const completed = {
+	type: "response.completed",
+	response: {
+		usage: {
+			input_tokens: 10,
+			output_tokens: 4,
+			total_tokens: 14,
+			input_tokens_details: { cached_tokens: 3 },
+			output_tokens_details: { reasoning_tokens: 2 },
+		},
+	},
+};
+const addCall = (index: number, args = "") => ({
+	type: "response.output_item.added",
+	output_index: index,
+	item: {
+		type: "function_call",
+		id: `item${index}`,
+		call_id: `call${index}`,
+		name: `tool${index}`,
+		arguments: args,
+	},
+});
+const argsDone = (index: number, args: string) => ({
+	type: "response.function_call_arguments.done",
+	item_id: `item${index}`,
+	arguments: args,
+});
+const callDone = (index: number, args: string) => ({
+	...addCall(index, args),
+	type: "response.output_item.done",
+});
+const argDelta = "response.function_call_arguments.delta";
+
+it("ignores extension deltas but rejects malformed text deltas", async () => {
+	const fetch = vi
+		.fn()
+		.mockResolvedValueOnce(
+			sse(
+				{ type: "custom.delta", delta: {} },
+				{ type: "response.output_text.delta", delta: "ok" },
+				completed,
+			),
+		)
+		.mockResolvedValueOnce(
+			sse({ type: "response.output_text.delta", delta: {} }, completed),
+		);
+	const provider = new ResponsesProvider({ ...base, fetch });
+	expect((await provider.complete(request)).content).toEqual([
+		{ type: "text", text: "ok" },
+	]);
+	await expect(provider.complete(request)).rejects.toMatchObject({
+		code: "PROVIDER_STREAM",
+	});
+});
+it("emits streamed summaries once when the final item has a different set of keys", async () => {
+	const fetch = async () =>
+		sse(
+			{
+				type: "response.reasoning_summary_text.delta",
+				output_index: 0,
+				delta: "first",
+			},
+			{
+				type: "response.output_item.done",
+				output_index: 0,
+				item: { id: "r0", type: "reasoning", summary: [{ text: "first" }] },
+			},
+			{
+				type: "response.reasoning_text.delta",
+				output_index: 1,
+				item_id: "r1",
+				delta: "second",
+			},
+			{
+				type: "response.output_item.done",
+				output_index: 1,
+				item: {
+					type: "reasoning",
+					summary: [{ text: "second" }],
+					encrypted_content: "sealed",
+				},
+			},
+			completed,
+		);
+	const result = await new ResponsesProvider({ ...base, fetch }).complete(
+		request,
+	);
+	expect(result.content).toEqual([
+		{ type: "reasoning", id: "r0", text: "first" },
+		{ type: "reasoning", id: "r1", text: "second", encryptedContent: "sealed" },
+	]);
+});
+it("rejects invalid summary entries as stream errors without retrying", async () => {
+	for (const part of [null, {}, { text: 42 }]) {
+		const fetch = vi.fn(async () =>
+			sse(
+				{
+					type: "response.output_item.done",
+					item: { type: "reasoning", summary: [part] },
+				},
+				completed,
+			),
+		);
+		await expect(
+			new ResponsesProvider({ ...base, fetch }).complete(request),
+		).rejects.toMatchObject({ code: "PROVIDER_STREAM" });
+		expect(fetch).toHaveBeenCalledOnce();
+	}
+});
+it("validates provider URLs and blank tokenizer endpoints before requests", () => {
+	for (const Provider of [ChatCompletionsProvider, ResponsesProvider])
+		for (const patch of [
+			{ baseUrl: " " },
+			{ baseUrl: "invalid" },
+			{ tokenizeEndpoint: "" },
+			{ tokenizeEndpoint: "   " },
+			{ tokenizeEndpoint: "https://[" },
+		])
+			expect(() => new Provider({ ...base, ...patch })).toThrow(
+				expect.objectContaining({ code: "INVALID_ARGUMENT" }),
+			);
+});
+it("retries an interrupted tokenize body, never malformed JSON", async () => {
+	const broken = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.error(new TypeError("socket closed"));
+		},
+	});
+	const fetch = vi
+		.fn()
+		.mockResolvedValueOnce(new Response(broken))
+		.mockResolvedValueOnce(Response.json({ count: 12 }))
+		.mockResolvedValueOnce(new Response("{"));
+	const provider = new ChatCompletionsProvider({
+		...base,
+		fetch,
+		tokenizeEndpoint: "/tokenize",
+	});
+	expect(await provider.countTokens?.(request)).toBe(12);
+	await expect(provider.countTokens?.(request)).rejects.toMatchObject({
+		code: "PROVIDER_HTTP",
+		retryable: false,
+	});
+	expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it("collects interleaved sparse indices by call_id and applies only the first nonempty arguments fallback", async () => {
+	const p = new ResponsesProvider({
+		...base,
+		fetch: async () =>
+			sse(
+				addCall(5),
+				addCall(1, '{"a":'),
+				addCall(8),
+				addCall(9),
+				{ type: argDelta, item_id: "item5", delta: "{" },
+				{ type: argDelta, output_index: 1, delta: "1}" },
+				{ type: argDelta, item_id: "item5", delta: "}" },
+				argsDone(5, "{}"),
+				argsDone(8, "{}"),
+				callDone(5, "{}"),
+				callDone(8, "{}"),
+				callDone(1, '{"a":1}'),
+				callDone(9, "{}"),
+				completed,
+			),
+	});
+	const model = await p.complete(request);
+	expect(model.toolCalls).toEqual(
+		[1, 5, 8, 9].map((i) => ({
+			id: `call${i}`,
+			name: `tool${i}`,
+			argumentsJson: i === 1 ? '{"a":1}' : "{}",
+		})),
+	);
+	expect(model.finishReason).toBe("tool_calls");
+	expect(model.usage).toStrictEqual({
+		inputTokens: 10,
+		outputTokens: 4,
+		totalTokens: 14,
+		cachedInputTokens: 3,
+		reasoningTokens: 2,
+	});
+});
+it("preserves named reasoning items, hides anonymous think tags on replay and protects Responses request fields", async () => {
+	const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+		sse(
+			{
+				type: "response.reasoning_summary_text.delta",
+				item_id: "r1",
+				delta: "sum",
+			},
+			{
+				type: "response.reasoning_summary_text.delta",
+				item_id: "r1",
+				delta: "mary",
+			},
+			{
+				type: "response.output_item.done",
+				item: {
+					type: "reasoning",
+					id: "r1",
+					summary: [{ text: "summary" }],
+					encrypted_content: "one",
+				},
+			},
+			{
+				type: "response.output_item.done",
+				item: {
+					type: "reasoning",
+					id: "r2",
+					summary: [{ text: "two" }],
+					encrypted_content: "second",
+				},
+			},
+			{
+				type: "response.output_item.done",
+				item: { type: "reasoning", id: "r3", encrypted_content: "three" },
+			},
+			{ type: "response.output_text.delta", delta: "<thi" },
+			{ type: "response.output_text.delta", delta: "nk>private</think>hi" },
+			{ type: "response.refusal.delta", delta: "!" },
+			{ type: "response.reasoning_text.delta", delta: "native", item_id: "r4" },
+			{ type: "response.reasoning.delta", delta: " text", item_id: "r4" },
+			completed,
+		),
+	);
+	const provider = new ResponsesProvider({
+		...base,
+		fetch,
+		replayReasoning: true,
+		extraBody: { model: "bad", stream: false, input: [], flag: true },
+	});
+	const first = await provider.complete(request);
+	expect(first.content).toEqual([
+		{ type: "reasoning", id: "r1", text: "summary", encryptedContent: "one" },
+		{ type: "reasoning", id: "r2", text: "two", encryptedContent: "second" },
+		{ type: "reasoning", id: "r3", text: "", encryptedContent: "three" },
+		{ type: "reasoning", text: "private" },
+		{ type: "text", text: "hi!" },
+		{ type: "reasoning", text: "native text", id: "r4" },
+	]);
+	expect(fetch.mock.calls[0]?.[0]).toBe("https://host/api/v1/responses");
+	expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({
+		store: false,
+		model: "test",
+		input: [],
+		stream: true,
+		flag: true,
+	});
+	const tool = {
+		name: "find",
+		description: "lookup",
+		parameters: { type: "object" },
+	};
+	await provider.complete({
+		messages: [
+			{ role: "user", content: [{ type: "text", text: "query" }] },
+			{
+				role: "assistant",
+				content: first.content,
+				toolCalls: [{ name: "find", id: "c", argumentsJson: "{}" }],
+			},
+			{
+				role: "tool",
+				content: [{ type: "text", text: "ok" }],
+				toolName: "find",
+				toolCallId: "c",
+			},
+		],
+		tools: [tool],
+		systemPrompt: "base",
+		summary: "context",
+		temperature: 0,
+		maxOutputTokens: 15,
+		extraBody: { stream: false, model: "wrong", input: [], store: true },
+	});
+	expect(JSON.parse(String(fetch.mock.calls[1]?.[1]?.body))).toStrictEqual({
+		store: true,
+		model: "test",
+		stream: true,
+		flag: true,
+		instructions: "base\n\ncontext",
+		temperature: 0,
+		max_output_tokens: 15,
+		tools: [{ ...tool, type: "function", strict: false }],
+		input: [
+			{ role: "user", content: [{ type: "input_text", text: "query" }] },
+			{
+				type: "reasoning",
+				id: "r1",
+				summary: [{ type: "summary_text", text: "summary" }],
+				encrypted_content: "one",
+			},
+			{
+				type: "reasoning",
+				id: "r2",
+				summary: [{ type: "summary_text", text: "two" }],
+				encrypted_content: "second",
+			},
+			{ type: "reasoning", id: "r3", summary: [], encrypted_content: "three" },
+			{ role: "assistant", content: "hi!" },
+			{
+				type: "reasoning",
+				id: "r4",
+				summary: [{ type: "summary_text", text: "native text" }],
+			},
+			{ type: "function_call", call_id: "c", name: "find", arguments: "{}" },
+			{ type: "function_call_output", call_id: "c", output: "ok" },
+		],
+	});
+});
+it("never concatenates anonymous ciphertext blocks with one another or with plain reasoning", async () => {
+	async function* events(): AsyncGenerator<ModelStreamEvent> {
+		for (const encryptedContent of ["first", "second"])
+			yield { type: "reasoning_delta", delta: "", encryptedContent };
+		yield { type: "reasoning_delta", delta: "hello" };
+		yield { type: "reasoning_delta", delta: "!" };
+	}
+	expect((await collectModelResponse(events())).content).toEqual([
+		{ type: "reasoning", text: "", encryptedContent: "first" },
+		{ type: "reasoning", text: "", encryptedContent: "second" },
+		{ type: "reasoning", text: "hello!" },
+	]);
+});
+it("requires a terminal event and refuses to dispatch incomplete tool calls", async () => {
+	const incomplete = {
+		type: "response.incomplete",
+		response: {
+			...completed.response,
+			incomplete_details: { reason: "max_output_tokens" },
+		},
+	};
+	for (const chunks of [
+		[],
+		[{ type: "response.output_text.delta", delta: "partial" }],
+		[addCall(0, "{"), incomplete],
+		[addCall(0), argsDone(0, "{}"), incomplete],
+		[
+			addCall(0),
+			{
+				...callDone(0, "{}"),
+				item: { ...callDone(0, "{}").item, status: "incomplete" },
+			},
+			incomplete,
+		],
+		[{ type: "response.failed" }],
+		[{ type: "error" }],
+		[{ type: "response.completed", response: { usage: { input_tokens: -1 } } }],
+	]) {
+		const fetch = vi.fn(async () => sse(...chunks));
+		await expect(
+			new ResponsesProvider({ ...base, fetch }).complete(request),
+		).rejects.toMatchObject({ code: "PROVIDER_STREAM" });
+		expect(fetch).toHaveBeenCalledOnce();
+	}
+	const success = new ResponsesProvider({
+		...base,
+		fetch: async () =>
+			sse({ type: "response.output_text.delta", delta: "abc<th" }, incomplete),
+	});
+	expect(await success.complete(request)).toMatchObject({
+		content: [{ type: "text", text: "abc<th" }],
+		finishReason: "max_output_tokens",
+		usage: { totalTokens: 14 },
+	});
+});
+it("retries Responses only before output and redacts transport failures", async () => {
+	const fetch = vi
+		.fn<typeof globalThis.fetch>()
+		.mockResolvedValueOnce(new Response("busy", { status: 503 }))
+		.mockResolvedValueOnce(sse(completed));
+	const p = new ResponsesProvider({ ...base, fetch, apiKey: "secret-key" });
+	expect((await p.complete(request)).finishReason).toBe("completed");
+	expect(fetch).toHaveBeenCalledTimes(2);
+	fetch.mockRejectedValue(new Error("secret-key Authorization: Bearer secret"));
+	await expect(p.complete(request)).rejects.toMatchObject({
+		code: "PROVIDER_HTTP",
+		cause: expect.objectContaining({
+			message: expect.not.stringMatching(/secret|Authorization/),
+		}),
+	});
+});
+it.each([ChatCompletionsProvider, ResponsesProvider])(
+	"configures vLLM counting only on request for %s",
+	async (Provider) => {
+		const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+			Response.json({ count: 0, tokens: [99] }),
+		);
+		const config = { ...base, fetch, replayReasoning: true };
+		expect(new Provider(config).countTokens).toBeUndefined();
+		const tool = {
+			name: "lookup",
+			description: "find",
+			parameters: { type: "object" },
+		};
+		const input: ModelRequest = {
+			systemPrompt: "sys",
+			summary: "old",
+			tools: [tool],
+			messages: [
+				{ role: "user", content: [{ type: "text", text: "abc" }] },
+				{
+					role: "assistant",
+					content: [
+						{ type: "reasoning", text: "readable", encryptedContent: "secret" },
+						{ type: "reasoning", text: "", encryptedContent: "cipher" },
+					],
+				},
+			],
+		};
+		const p = new Provider({ ...config, tokenizeEndpoint: "/tokenize" });
+		expect(await p.countTokens?.(input)).toBe(0);
+		expect(fetch.mock.calls[0]?.[0]).toBe("https://host/tokenize");
+		expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({
+			model: "test",
+			add_generation_prompt: true,
+			tools: [{ type: "function", function: tool }],
+			messages: [
+				{ role: "system", content: "sys\n\nold" },
+				{ role: "user", content: "abc" },
+				{ role: "assistant", content: "", reasoning_content: "readable" },
+			],
+		});
+		fetch.mockResolvedValueOnce(Response.json({ tokens: [8, 9] }));
+		const endpoint = "https://other/tokenize";
+		expect(
+			await new Provider({
+				...config,
+				tokenizeEndpoint: endpoint,
+			}).countTokens?.(request),
+		).toBe(2);
+		expect(fetch.mock.calls[1]?.[0]).toBe(endpoint);
+		for (const invalid of [
+			{ count: -1 },
+			{ count: 1.5 },
+			{ tokens: "bad" },
+			{},
+		]) {
+			fetch.mockResolvedValueOnce(Response.json(invalid));
+			await expect(p.countTokens?.(request)).rejects.toMatchObject({
+				code: "PROVIDER_HTTP",
+			});
+		}
+		await expect(
+			p.countTokens?.({ ...request, signal: AbortSignal.abort() }),
+		).rejects.toMatchObject({ code: "ABORTED" });
+	},
+);
+it("sends tool image URLs for compatible Chat backends, without encrypted reasoning", async () => {
+	const media = createMediaService();
+	const image = await media.register(
+		Buffer.from("47494638396102000200000000", "hex"),
+	);
+	const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+		sse(choice({ content: "ok" })),
+	);
+	const messages: ModelRequest["messages"] = [
+		{
+			role: "assistant",
+			content: [{ type: "reasoning", text: "", encryptedContent: "secret" }],
+			toolCalls: [{ id: "c", name: "read_image", argumentsJson: "{}" }],
+		},
+		{ role: "tool", toolName: "read_image", toolCallId: "c", content: [image] },
+	];
+	await provider(fetch, { replayReasoning: true }).complete({
+		media,
+		messages,
+	});
+	const body = JSON.parse(String(fetch.mock.calls[0]?.[1]?.body));
+	expect(body.messages[0]).not.toHaveProperty("reasoning_content");
+	expect(body.messages[1]).toEqual({
+		role: "tool",
+		tool_call_id: "c",
+		content: [
+			{
+				type: "image_url",
+				image_url: { url: await media.toDataUrl(image.mediaId) },
+			},
+		],
+	});
+	await expect(
+		new ResponsesProvider({ ...base, fetch }).complete({ messages }),
+	).rejects.toMatchObject({ code: "MEDIA_ERROR" });
+});
+
+it("attaches a late encrypted completion to its own item and rejects pending calls listed in the terminal response", async () => {
+	const fetch = vi
+		.fn<typeof globalThis.fetch>()
+		.mockResolvedValueOnce(
+			sse(
+				{
+					type: "response.reasoning_summary_text.delta",
+					item_id: "first",
+					delta: "summary",
+				},
+				{ type: "response.output_text.delta", delta: "answer" },
+				{
+					type: "response.output_item.done",
+					item: {
+						type: "reasoning",
+						id: "first",
+						encrypted_content: "secret",
+						summary: [{ text: "summary" }],
+					},
+				},
+				completed,
+			),
+		)
+		.mockResolvedValueOnce(
+			sse({
+				type: "response.incomplete",
+				response: {
+					output: [{ type: "function_call", status: "in_progress" }],
+				},
+			}),
+		);
+	const provider = new ResponsesProvider({ ...base, fetch });
+	expect((await provider.complete(request)).content).toEqual([
+		{
+			type: "reasoning",
+			text: "summary",
+			id: "first",
+			encryptedContent: "secret",
+		},
+		{ type: "text", text: "answer" },
+	]);
+	await expect(provider.complete(request)).rejects.toMatchObject({
+		code: "PROVIDER_STREAM",
+	});
+});
+it("preserves timeout and redaction for /tokenize and resolves endpoints under the base path", async () => {
+	const fetch = vi
+		.fn<typeof globalThis.fetch>()
+		.mockImplementationOnce(
+			(_url, init) =>
+				new Promise<Response>((_resolve, reject) => {
+					init?.signal?.addEventListener(
+						"abort",
+						() => reject(init.signal?.reason),
+						{ once: true },
+					);
+				}),
+		)
+		.mockResolvedValueOnce(
+			new Response("tokenize-key Authorization: Bearer token", { status: 401 }),
+		);
+	const provider = new ResponsesProvider({
+		...base,
+		fetch,
+		timeoutMs: 20,
+		apiKey: "tokenize-key",
+		tokenizeEndpoint: "tokenize",
+	});
+	await expect(provider.countTokens?.(request)).rejects.toMatchObject({
+		code: "TIMEOUT",
+	});
+	expect(fetch.mock.calls[0]?.[0]).toBe("https://host/api/v1/tokenize");
+	await expect(provider.countTokens?.(request)).rejects.toMatchObject({
+		code: "PROVIDER_HTTP",
+		message: expect.not.stringMatching(/tokenize-key|Authorization|Bearer/),
+	});
+	expect(fetch).toHaveBeenCalledTimes(2);
+});

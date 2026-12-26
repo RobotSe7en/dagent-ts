@@ -7,6 +7,7 @@ import {
 	DagentError,
 	EMPTY_TOKEN_USAGE,
 	type MediaService,
+	type Message,
 	type PendingBatchState,
 	type RunCheckpoint,
 	type RunEvent,
@@ -54,6 +55,8 @@ export interface LoopServices {
 	readonly env: ExecutionEnvironment;
 	readonly compactor?: Compactor;
 	readonly media?: MediaService;
+	readonly maxToolResultChars?: number;
+	readonly maxCheckpointMediaBytes?: number;
 	readonly maxToolConcurrency?: number;
 	readonly persistence?: PersistenceSink;
 	readonly approvalPolicy?: ApprovalPolicy;
@@ -92,6 +95,7 @@ export async function runLoop(
 		checkpoint,
 	} = session;
 	const { provider, media, compactor, env } = config;
+	const countTokens = compactor && provider.countTokens?.bind(provider);
 	let turns = checkpoint?.turn ?? 0;
 	let usage = checkpoint?.usage ?? EMPTY_TOKEN_USAGE;
 	let resume = session.resume;
@@ -109,6 +113,26 @@ export async function runLoop(
 			usage,
 			...(pendingBatch && { pendingBatch }),
 		};
+	}
+	async function withMedia(snapshot: RunCheckpoint): Promise<RunCheckpoint> {
+		if (!media?.exportBlobs) return snapshot;
+		const ids = new Set<string>();
+		function collect(messages: readonly Message[]) {
+			for (const message of messages) {
+				if (message.role === "assistant") continue;
+				for (const part of message.content)
+					if (part.type === "image") ids.add(part.mediaId);
+			}
+		}
+		collect(snapshot.conversation.messages);
+		if (snapshot.pendingBatch) collect(snapshot.pendingBatch.completedResults);
+		if (!ids.size) return snapshot;
+		const mediaBlobs = await media.exportBlobs(
+			[...ids],
+			config.maxCheckpointMediaBytes,
+		);
+		throwIfAborted(signal);
+		return { ...snapshot, mediaBlobs };
 	}
 	function assertNoPendingBatch() {
 		if (pendingBatch)
@@ -191,7 +215,11 @@ export async function runLoop(
 		async commitTurn() {
 			throwIfAborted(signal);
 			assertNoPendingBatch();
-			await persistence?.commit(snapshot(), signal);
+			await persistence?.commit(
+				snapshot(),
+				signal,
+				media?.exportBlobs ? withMedia : undefined,
+			);
 		},
 		async callModel() {
 			throwIfAborted(signal);
@@ -207,19 +235,34 @@ export async function runLoop(
 			turns = turn;
 			try {
 				throwIfAborted(signal);
+				const prev = ctx.conversation;
 				const prepared = await prepareContext({
 					systemPrompt,
-					conversation: ctx.conversation,
+					conversation: prev,
 					tools,
 					compactor,
 					signal,
 					usage,
+					maxToolResultChars: config.maxToolResultChars,
+					storeArtifact: (name, content, options) =>
+						env.storeArtifact(name, content, options),
+					...(countTokens && {
+						tokenCounter: ({ conversation, systemPrompt, tools, signal }) =>
+							countTokens({
+								...conversation,
+								systemPrompt,
+								tools,
+								signal,
+								media,
+							}),
+					}),
 				});
-				const removed =
-					ctx.conversation.messages.length -
-					prepared.conversation.messages.length;
 				ctx.conversation = prepared.conversation;
 				if (prepared.compactedMessageCount > 0) {
+					const removed = Math.max(
+						0,
+						prev.messages.length - prepared.conversation.messages.length,
+					);
 					persistence?.recordCompaction(
 						prepared.compactedMessageCount,
 						removed,
@@ -231,6 +274,8 @@ export async function runLoop(
 						timestamp: Date.now(),
 						compactedMessageCount: prepared.compactedMessageCount,
 					});
+				} else if (prepared.conversation !== prev) {
+					persistence?.markCheckpointNeeded();
 				}
 				throwIfAborted(signal);
 				const stream = provider.stream({
@@ -251,7 +296,7 @@ export async function runLoop(
 						);
 					} else if (
 						event.type === "text_delta" ||
-						event.type === "reasoning_delta"
+						(event.type === "reasoning_delta" && event.delta.length > 0)
 					) {
 						await emit({
 							type:
@@ -294,7 +339,8 @@ export async function runLoop(
 		steering.close();
 		throwIfAborted(signal);
 		if (result.status === "paused") {
-			const checkpoint = snapshot(result.pendingBatch);
+			const checkpoint = await withMedia(snapshot(result.pendingBatch));
+			throwIfAborted(signal);
 			await persistence?.commit(checkpoint, signal);
 			return {
 				status: "paused",

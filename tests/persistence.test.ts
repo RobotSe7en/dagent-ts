@@ -2,9 +2,13 @@ import { expect, it, vi } from "vitest";
 import {
 	type ChangeBatch,
 	type ConversationState,
+	createMediaService,
 	createRunner,
 	createUiTools,
+	createWorkspaceTools,
 	DagentError,
+	MAX_CHECKPOINT_MEDIA_BYTES,
+	type ModelProvider,
 	type RunEvent,
 	type UserMessage,
 } from "../src/index.js";
@@ -374,5 +378,140 @@ it("does not resend old messages when a compactor reports work without removing 
 			},
 		},
 	]);
+	await runner.close();
+});
+
+it.each([false, true])(
+	"checkpoints a previously committed tool preview without resending old messages (fail=%s)",
+	async (fail) => {
+		const oversized = "x".repeat(450);
+		const env = createMemoryEnvironment({ "large.txt": oversized });
+		const store = vi.spyOn(env, "storeArtifact");
+		const batches: ChangeBatch[] = [];
+		const media = createMediaService();
+		const image = await media.register(
+			Buffer.from("47494638396104000400000000", "hex"),
+		);
+		const exportBlobs = vi.spyOn(media, "exportBlobs");
+		const provider = createMockProvider([
+			{ toolCalls: [call("x", "read_file", { path: "large.txt" })] },
+			{ text: "done" },
+		]);
+		const runner = createRunner({
+			env,
+			provider,
+			media,
+			tools: createWorkspaceTools({ readOnly: true }),
+			maxToolResultChars: 128,
+			maxCheckpointMediaBytes: 1024,
+			persistence: {
+				async commit(batch) {
+					batches.push(batch);
+					if (batch.turn === 2 && fail) throw new Error("sink failed");
+				},
+			},
+		});
+		const handle = runner.run({ prompt: [image] });
+		const result = await handle.result;
+		expect((await drain(handle)).map((e) => e.type)).not.toContain(
+			"context.compacted",
+		);
+		expect(batches).toHaveLength(2);
+		expect(batches[0]?.checkpoint).toBeUndefined();
+		expect(batches[0]?.appendedMessages[2]?.content[0]).toMatchObject({
+			text: expect.stringContaining(oversized),
+		});
+		expect(batches[1]?.appendedMessages).toEqual([
+			{ role: "assistant", content: [{ type: "text", text: "done" }] },
+		]);
+		expect(batches[1]).not.toHaveProperty("compactedMessageCount");
+		expect(store).toHaveBeenCalledOnce();
+		const path = await store.mock.results[0]?.value;
+		expect((await env.readFile(path)).content).toBe(oversized);
+		expect(exportBlobs).toHaveBeenCalledExactlyOnceWith([image.mediaId], 1024);
+		expect(batches[1]?.checkpoint?.mediaBlobs).toHaveLength(1);
+		const preview = provider.requests[1]?.messages[2];
+		expect(preview?.content[0]).toMatchObject({
+			text: expect.stringContaining(".dagent-artifacts/tool-"),
+		});
+		expect(batches[1]?.checkpoint?.conversation.messages[2]).toBe(preview);
+		if (fail)
+			expect(result).toMatchObject({
+				status: "failed",
+				error: { code: "PERSISTENCE_ERROR" },
+				conversation: { messages: batches[0]?.appendedMessages },
+			});
+		else
+			expect(result).toMatchObject({
+				status: "completed",
+				conversation: batches[1]?.checkpoint?.conversation,
+			});
+		await runner.close();
+	},
+);
+it("injects exact counting only for compaction and passes the candidate model request", async () => {
+	const media = createMediaService();
+	const countTokens = vi.fn(async () => 42);
+	const provider: ModelProvider = {
+		...createMockProvider([{ text: "ok" }]),
+		countTokens,
+	};
+	const runner = createRunner({
+		provider,
+		env: createMemoryEnvironment(),
+		media,
+		systemPrompt: "base",
+		useDefaultSystemPrompt: false,
+		compactor: {
+			async maybeCompact(input) {
+				const conversation = { summary: "new", messages: [user("candidate")] };
+				expect(await input.tokenCounter?.({ ...input, conversation })).toBe(42);
+				expect(countTokens).toHaveBeenCalledWith({
+					...conversation,
+					systemPrompt: "base",
+					signal: input.signal,
+					tools: [],
+					media,
+				});
+				return { conversation, compactedMessageCount: 1 };
+			},
+		},
+	});
+	expect((await runner.run({ prompt: "go" }).result).status).toBe("completed");
+	await runner.close();
+	const plain = createRunner({
+		provider: { ...createMockProvider([{ text: "ok" }]), countTokens },
+		env: createMemoryEnvironment(),
+	});
+	await plain.run({ prompt: "go" }).result;
+	expect(countTokens).toHaveBeenCalledOnce();
+	await plain.close();
+});
+it("rejects invalid run quotas and fails a pause if its export exceeds the configured budget", async () => {
+	const media = createMediaService();
+	const image = await media.register(
+		Buffer.from("47494638396104000400000000", "hex"),
+	);
+	const config = {
+		provider: createMockProvider([pendingTurn]),
+		tools: createUiTools(),
+		env: createMemoryEnvironment(),
+		media,
+	};
+	for (const patch of [
+		{ maxToolResultChars: 127 },
+		{ maxCheckpointMediaBytes: MAX_CHECKPOINT_MEDIA_BYTES + 1 },
+		{ maxCheckpointMediaBytes: 0 },
+	])
+		expect(() => createRunner({ ...config, ...patch })).toThrow(
+			expect.objectContaining({ code: "INVALID_ARGUMENT" }),
+		);
+	const runner = createRunner({ ...config, maxCheckpointMediaBytes: 1 });
+	const handle = runner.run({ prompt: [image] });
+	expect(await handle.result).toMatchObject({
+		status: "failed",
+		error: { code: "MEDIA_ERROR" },
+	});
+	expect((await drain(handle)).at(-1)?.type).toBe("run.failed");
 	await runner.close();
 });

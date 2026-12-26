@@ -4,6 +4,7 @@ import {
 	type ConversationState,
 	DagentError,
 	type InterruptResolution,
+	MAX_CHECKPOINT_MEDIA_BYTES,
 	parseConversationState,
 	parseRunCheckpoint,
 	type RunCheckpoint,
@@ -112,11 +113,20 @@ export class Runner {
 		for (const key of [
 			"maxTurns",
 			"maxToolConcurrency",
+			"maxToolResultChars",
+			"maxCheckpointMediaBytes",
 			"maxSteeringQueueSize",
 			"eventChannelCapacity",
 		] as const) {
 			const value = config[key];
-			if (value !== undefined && (!Number.isSafeInteger(value) || value < 1))
+			if (
+				value !== undefined &&
+				(!Number.isSafeInteger(value) ||
+					value < 1 ||
+					(key === "maxToolResultChars" && value < 128) ||
+					(key === "maxCheckpointMediaBytes" &&
+						value > MAX_CHECKPOINT_MEDIA_BYTES))
+			)
 				throw new DagentError("INVALID_ARGUMENT", `Invalid ${key}`);
 		}
 		this.config = config;
@@ -199,6 +209,16 @@ export class Runner {
 					toolsSnapshot,
 				);
 				const definitions = this.registry.listDefinitions(allowed);
+				const blobs = state.checkpoint?.mediaBlobs;
+				if (blobs?.length) {
+					if (!this.config.media?.importBlobs)
+						throw new DagentError(
+							"MEDIA_ERROR",
+							"Media import required to resume checkpoint",
+						);
+					await this.config.media.importBlobs(blobs);
+					throwIfAborted(signal);
+				}
 				const systemPrompt = assembleSystemPrompt({
 					basePrompt: input.systemPrompt ?? this.config.systemPrompt,
 					useDefaultBase: this.config.useDefaultSystemPrompt,

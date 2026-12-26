@@ -1,10 +1,12 @@
 import { expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
+	createMediaService,
 	createUiTools,
 	createWorkspaceTools,
 	DagentError,
 	defineTool,
+	MAX_SINGLE_MEDIA_BLOB_BYTES,
 	type Tool,
 	ToolRegistry,
 } from "../src/index.js";
@@ -140,6 +142,7 @@ it("advertises only allowed builtins and attaches valid cursors", async () => {
 		"read_file",
 		"glob",
 		"grep",
+		"read_image",
 	]);
 	expect(
 		createWorkspaceTools({ allowExec: false }).map((t) => t.name),
@@ -213,4 +216,35 @@ it("declares exclusive UI tools, validates options and requires a channel outsid
 				).toThrow(expect.objectContaining({ code: "INVALID_ARGUMENT" }));
 		}
 	}
+});
+
+it("loads an image through the read-only tool set and requires a media service", async () => {
+	const tool = createWorkspaceTools({ readOnly: true }).find(
+		(t) => t.name === "read_image",
+	);
+	if (!tool) throw new Error("Missing read_image");
+	expect(tool.parallelSafe).toBe(true);
+	expect(() => tool.parseArgs('{"path":""}')).toThrow(
+		expect.objectContaining({ code: "INVALID_ARGUMENT" }),
+	);
+	const path = "view.gif";
+	const env = createMemoryEnvironment({
+		[path]: Buffer.from("4749463839610a000500000000", "hex"),
+	});
+	const read = vi.spyOn(env, "readFileBytes");
+	const ctx = { env, signal: new AbortController().signal, toolCallId: "r" };
+	await expect(tool.execute({ path }, ctx)).rejects.toMatchObject({
+		code: "MEDIA_ERROR",
+	});
+	expect(read).not.toHaveBeenCalled();
+	const media = createMediaService();
+	const result = await tool.execute({ path }, { ...ctx, media });
+	expect(read).toHaveBeenCalledWith(path, {
+		maxBytes: MAX_SINGLE_MEDIA_BLOB_BYTES,
+		signal: ctx.signal,
+	});
+	expect(result.content).toMatchObject([
+		{ type: "text", text: "Image loaded from view.gif (image/gif, 10x5)" },
+		{ type: "image", width: 10, height: 5 },
+	]);
 });

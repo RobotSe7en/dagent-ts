@@ -29,7 +29,13 @@ export interface ToolDefinition {
 }
 export type ModelStreamEvent =
 	| { readonly type: "text_delta"; readonly delta: string }
-	| { readonly type: "reasoning_delta"; readonly delta: string }
+	| {
+			readonly type: "reasoning_delta";
+			readonly delta: string;
+			readonly itemId?: string;
+			readonly outputIndex?: number;
+			readonly encryptedContent?: string;
+	  }
 	| {
 			readonly type: "tool_call_delta";
 			readonly index: number;
@@ -59,6 +65,7 @@ export async function collectModelResponse(
 ): Promise<ModelResponse> {
 	const content: (TextPart | ReasoningBlock)[] = [];
 	const calls = new Map<number, ToolCall>();
+	const reasoning = new Map<string | number, number>();
 	let usage = EMPTY_TOKEN_USAGE;
 	let finishReason: string | undefined;
 	for await (const event of stream) {
@@ -70,13 +77,47 @@ export async function collectModelResponse(
 			case "usage":
 				usage = addTokenUsage(usage, event.usage);
 				break;
-			case "text_delta":
-			case "reasoning_delta": {
-				const type = event.type === "text_delta" ? "text" : "reasoning";
+			case "text_delta": {
 				const prev = content.at(-1);
-				if (prev?.type === type)
-					content[content.length - 1] = { type, text: prev.text + event.delta };
-				else content.push({ type, text: event.delta });
+				if (prev?.type === "text")
+					content[content.length - 1] = {
+						type: "text",
+						text: prev.text + event.delta,
+					};
+				else content.push({ type: "text", text: event.delta });
+				break;
+			}
+			case "reasoning_delta": {
+				const { itemId, outputIndex, encryptedContent, delta } = event;
+				const last = content.at(-1);
+				let index = content.length;
+				if (itemId || outputIndex !== undefined) {
+					// Some streams only reveal the ID on completion. Attach late
+					// metadata by either key, but only concatenate adjacent text.
+					const known =
+						(itemId ? reasoning.get(itemId) : undefined) ??
+						(outputIndex !== undefined
+							? reasoning.get(outputIndex)
+							: undefined);
+					if (known !== undefined && (!delta || known === index - 1))
+						index = known;
+					if (itemId) reasoning.set(itemId, index);
+					if (outputIndex !== undefined) reasoning.set(outputIndex, index);
+				} else if (
+					last?.type === "reasoning" &&
+					!last.id &&
+					last.encryptedContent === undefined &&
+					encryptedContent === undefined
+				)
+					index--;
+				const prev = content[index];
+				content[index] = {
+					type: "reasoning",
+					...(prev?.type === "reasoning" && prev),
+					text: (prev?.text ?? "") + delta,
+					...(itemId && { id: itemId }),
+					...(encryptedContent !== undefined && { encryptedContent }),
+				};
 				break;
 			}
 			case "tool_call_delta": {

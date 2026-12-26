@@ -1,12 +1,16 @@
-import { setTimeout as delay } from "node:timers/promises";
 import {
 	DagentError,
-	extractAssistantText,
-	isDagentError,
 	type TokenUsage,
 	throwIfAborted,
-	type UserMessage,
 } from "../protocol/index.js";
+import {
+	countTokensViaEndpoint,
+	fetchWithRetry,
+	type HttpConfig,
+	serializeChatMessagesAndTools,
+	validateHttpConfig,
+	validateUsage,
+} from "./http.js";
 import { ThinkTagParser } from "./reasoning.js";
 import { parseSSE } from "./sse.js";
 import {
@@ -16,92 +20,8 @@ import {
 	type ModelStreamEvent,
 } from "./types.js";
 
-export interface ChatCompletionsConfig {
-	readonly baseUrl: string;
-	readonly model: string;
-	readonly apiKey?: string;
-	readonly headers?: Readonly<Record<string, string>>;
-	readonly timeoutMs?: number;
-	readonly maxRetries?: number;
-	readonly retryBaseDelayMs?: number;
-	readonly maxRetryDelayMs?: number;
-	readonly extraBody?: Readonly<Record<string, unknown>>;
+export interface ChatCompletionsConfig extends HttpConfig {
 	readonly includeUsage?: boolean;
-	readonly replayReasoning?: boolean;
-	readonly fetch?: typeof fetch;
-}
-async function serializeParts(
-	parts: UserMessage["content"],
-	media: ModelRequest["media"],
-) {
-	if (parts.every((p) => p.type === "text"))
-		return parts.map((p) => p.text).join("");
-	return Promise.all(
-		parts.map(async (p) => {
-			if (p.type === "text") return p;
-			if (!media)
-				throw new DagentError("MEDIA_ERROR", "Media service required");
-			try {
-				const url = await media.toDataUrl(p.mediaId);
-				return { type: "image_url", image_url: { url } };
-			} catch (cause) {
-				throw new DagentError("MEDIA_ERROR", "Cannot load image", { cause });
-			}
-		}),
-	);
-}
-async function serialize(config: ChatCompletionsConfig, request: ModelRequest) {
-	const messages: unknown[] = [];
-	const system = [request.systemPrompt, request.summary]
-		.filter(Boolean)
-		.join("\n\n");
-	if (system) messages.push({ role: "system", content: system });
-	for (const msg of request.messages) {
-		if (msg.role === "assistant") {
-			const reasoning = config.replayReasoning
-				? msg.content
-						.filter((p) => p.type === "reasoning")
-						.map((p) => p.text)
-						.join("")
-				: undefined;
-			messages.push({
-				role: msg.role,
-				content: extractAssistantText(msg),
-				reasoning_content: reasoning || undefined,
-				tool_calls: msg.toolCalls?.length
-					? msg.toolCalls.map((c) => ({
-							id: c.id,
-							type: "function",
-							function: { name: c.name, arguments: c.argumentsJson },
-						}))
-					: undefined,
-			});
-		} else {
-			messages.push({
-				role: msg.role,
-				tool_call_id: msg.role === "tool" ? msg.toolCallId : undefined,
-				content: await serializeParts(msg.content, request.media),
-			});
-		}
-	}
-	return JSON.stringify({
-		...config.extraBody,
-		...request.extraBody,
-		model: config.model,
-		messages,
-		stream: true,
-		stream_options:
-			config.includeUsage === false ? undefined : { include_usage: true },
-		tools: request.tools?.length
-			? request.tools.map((tool) => ({ type: "function", function: tool }))
-			: undefined,
-		...(request.temperature !== undefined
-			? { temperature: request.temperature }
-			: {}),
-		...(request.maxOutputTokens !== undefined
-			? { max_tokens: request.maxOutputTokens }
-			: {}),
-	});
 }
 
 interface WireUsage {
@@ -132,9 +52,7 @@ function usage(data: WireUsage): TokenUsage {
 		...(cacheCreationInputTokens !== undefined && { cacheCreationInputTokens }),
 		...(reasoningTokens !== undefined && { reasoningTokens }),
 	};
-	if (Object.values(result).some((n) => !Number.isSafeInteger(n) || n < 0))
-		throw new DagentError("PROVIDER_STREAM", "Invalid usage");
-	return result;
+	return validateUsage(result);
 }
 interface WireToolCall {
 	index: number;
@@ -219,130 +137,43 @@ async function* events(
 	yield { type: "done", finishReason: finishReason ?? "stop" };
 }
 
-function redact(value: string, key?: string) {
-	const clean = value
-		.replace(/Bearer\s+\S+/gi, "[redacted]")
-		.replace(/Authorization[^\r\n]*/gi, "[redacted]");
-	return (key ? clean.replaceAll(key, "[redacted]") : clean).slice(0, 1024);
-}
-function retryAfter(header: string | null) {
-	const value = header?.trim();
-	if (!value) return;
-	if (/^\d+(?:\.\d+)?$/.test(value)) {
-		const ms = Number(value) * 1000;
-		return Number.isFinite(ms) ? ms : undefined;
-	}
-	// Date.parse also accepts negative numbers and partial dates.
-	const date = new Date(value);
-	if (!Number.isFinite(date.getTime()) || date.toUTCString() !== value) return;
-	return Math.max(0, date.getTime() - Date.now());
-}
+/** OpenAI Chat tool messages support text only. Image results are sent as
+ * image_url for compatible private backends. Use Responses for OpenAI tool images. */
 export class ChatCompletionsProvider implements ModelProvider {
 	readonly name = "chat-completions";
 	readonly #config: ChatCompletionsConfig;
+	declare readonly countTokens?: (request: ModelRequest) => Promise<number>;
 	constructor(config: ChatCompletionsConfig) {
-		if (
-			[
-				config.maxRetries,
-				config.retryBaseDelayMs,
-				config.maxRetryDelayMs,
-				config.timeoutMs,
-			].some((n) => n !== undefined && (!Number.isSafeInteger(n) || n < 0))
-		)
-			throw new DagentError(
-				"INVALID_ARGUMENT",
-				"Invalid retry or timeout option",
-			);
+		validateHttpConfig(config);
 		this.#config = config;
+		const { tokenizeEndpoint } = config;
+		if (tokenizeEndpoint)
+			this.countTokens = (request) =>
+				countTokensViaEndpoint(config, tokenizeEndpoint, request);
 	}
 	complete(request: ModelRequest) {
 		return collectModelResponse(this.stream(request));
 	}
 	async *stream(request: ModelRequest): AsyncGenerator<ModelStreamEvent> {
 		const config = this.#config;
-		const {
-			apiKey,
-			maxRetries = 2,
-			retryBaseDelayMs = 250,
-			maxRetryDelayMs = 10000,
-		} = config;
 		throwIfAborted(request.signal);
-		const body = await serialize(config, request);
+		const payload = await serializeChatMessagesAndTools(request, config);
+		const body = JSON.stringify({
+			...config.extraBody,
+			...request.extraBody,
+			model: config.model,
+			...payload,
+			stream: true,
+			stream_options:
+				config.includeUsage === false ? undefined : { include_usage: true },
+			...(request.temperature !== undefined
+				? { temperature: request.temperature }
+				: {}),
+			...(request.maxOutputTokens !== undefined
+				? { max_tokens: request.maxOutputTokens }
+				: {}),
+		});
 		const url = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
-		const headers = {
-			"Content-Type": "application/json",
-			...config.headers,
-			...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-		};
-		let hasYieldedEvent = false;
-		for (let attempt = 0; ; attempt++) {
-			throwIfAborted(request.signal);
-			const timeout = new AbortController();
-			const signal = request.signal
-				? AbortSignal.any([request.signal, timeout.signal])
-				: timeout.signal;
-			const timer =
-				config.timeoutMs === undefined
-					? undefined
-					: setTimeout(() => timeout.abort(), config.timeoutMs);
-			let wait = retryBaseDelayMs * 2 ** attempt;
-			try {
-				const response = await (config.fetch ?? fetch)(url, {
-					method: "POST",
-					body,
-					headers,
-					signal,
-				});
-				if (!response.ok) {
-					const status = response.status;
-					const message = redact(await response.text().catch(() => ""), apiKey);
-					wait = retryAfter(response.headers.get("retry-after")) ?? wait;
-					throw new DagentError(
-						status === 429 ? "PROVIDER_RATE_LIMIT" : "PROVIDER_HTTP",
-						`HTTP ${status} ${message}`,
-						{ retryable: status === 429 || status >= 500, details: { status } },
-					);
-				}
-				for await (const event of events(response, signal)) {
-					hasYieldedEvent = true;
-					yield event;
-				}
-				return;
-			} catch (cause) {
-				throwIfAborted(request.signal);
-				if (timeout.signal.aborted)
-					throw new DagentError(
-						hasYieldedEvent ? "PROVIDER_STREAM" : "TIMEOUT",
-						"Provider timeout",
-						{ retryable: false },
-					);
-				if (hasYieldedEvent)
-					throw new DagentError("PROVIDER_STREAM", "Stream interrupted", {
-						cause: new Error(redact(String(cause), apiKey)),
-					});
-				const error = isDagentError(cause)
-					? cause
-					: new DagentError("PROVIDER_HTTP", "Network failure", {
-							retryable: true,
-							cause: new Error(redact(String(cause), apiKey)),
-						});
-				if (
-					!error.retryable ||
-					!["PROVIDER_HTTP", "PROVIDER_RATE_LIMIT"].includes(error.code) ||
-					attempt >= maxRetries
-				)
-					throw error;
-			} finally {
-				clearTimeout(timer);
-			}
-			try {
-				await delay(Math.min(wait, maxRetryDelayMs), undefined, {
-					signal: request.signal,
-				});
-			} catch (cause) {
-				throwIfAborted(request.signal);
-				throw cause;
-			}
-		}
+		yield* fetchWithRetry(config, url, body, request.signal, events);
 	}
 }

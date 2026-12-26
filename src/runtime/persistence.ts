@@ -4,6 +4,7 @@ import {
 	type ConversationState,
 	DagentError,
 	EMPTY_TOKEN_USAGE,
+	type PendingBatchState,
 	type RunCheckpoint,
 	type TokenUsage,
 	throwIfAborted,
@@ -22,7 +23,7 @@ export class SerialPersistence {
 	private summary?: string;
 	private compacted = 0;
 	private usageDelta?: TokenUsage;
-	private clearPending: boolean;
+	private needsCheckpoint: boolean;
 	committedConversation: ConversationState;
 
 	constructor(
@@ -34,7 +35,7 @@ export class SerialPersistence {
 		this.committedConversation = baseline;
 		this.offset = baseline.messages.length;
 		this.summary = baseline.summary;
-		this.clearPending = resuming;
+		this.needsCheckpoint = resuming;
 	}
 	get settled() {
 		return this.tail;
@@ -48,12 +49,22 @@ export class SerialPersistence {
 	recordCompaction(count: number, removed: number) {
 		this.compacted += count;
 		// A compactor can also summarize in place without dropping any messages.
-		this.offset = Math.max(0, this.offset - Math.max(0, removed));
+		this.offset = Math.max(0, this.offset - removed);
 	}
-	commit(snapshot: RunCheckpoint, signal: AbortSignal) {
+	markCheckpointNeeded() {
+		this.needsCheckpoint = true;
+	}
+	willEmitCheckpoint(pending?: PendingBatchState) {
+		return !!pending || this.needsCheckpoint || this.compacted > 0;
+	}
+	commit(
+		snapshot: RunCheckpoint,
+		signal: AbortSignal,
+		withMedia?: (snapshot: RunCheckpoint) => Promise<RunCheckpoint>,
+	) {
 		const { runId, turn, conversation, pendingBatch } = snapshot;
 		const { messages, summary } = conversation;
-		const checkpoint = pendingBatch || this.clearPending || this.compacted > 0;
+		const checkpoint = this.willEmitCheckpoint(pendingBatch);
 		const summaryChanged = summary !== this.summary;
 		if (
 			!checkpoint &&
@@ -75,12 +86,18 @@ export class SerialPersistence {
 		this.summary = summary;
 		this.compacted = 0;
 		this.usageDelta = undefined;
-		this.clearPending = false;
+		this.needsCheckpoint = false;
 		// Rejection propagates to every queued and future commit without retrying.
 		this.tail = this.tail.then(async () => {
 			throwIfAborted(signal);
+			// Export only after reserving the delta, even for overlapping commits.
+			const ready =
+				withMedia && checkpoint
+					? { ...batch, checkpoint: await withMedia(snapshot) }
+					: batch;
+			throwIfAborted(signal);
 			try {
-				await this.sink.commit(batch, signal);
+				await this.sink.commit(ready, signal);
 				this.committedConversation = conversation;
 			} catch (cause) {
 				const error = toDagentError(cause);

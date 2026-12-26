@@ -2,11 +2,13 @@ import { expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
 	type ChangeBatch,
+	createMediaService,
 	createRunner,
 	createUiTools,
 	createWorkspaceTools,
 	defineTool,
 	type InterruptResolution,
+	ResponsesProvider,
 	type RunCheckpoint,
 	type RunHandle,
 	type RunInput,
@@ -728,4 +730,129 @@ it.each([
 	expect(commit).not.toHaveBeenCalled();
 	expect(provider.requests).toHaveLength(0);
 	await runner.close();
+});
+
+it("round-trips pending tool images and reasoning through a fresh Responses runner without executing twice", async () => {
+	const data = Buffer.from("47494638396102000200000000", "hex");
+	const url = `data:image/gif;base64,${data.toString("base64")}`;
+	const tools = [
+		...createWorkspaceTools({ readOnly: true }),
+		...createUiTools(),
+	];
+	const media = createMediaService();
+	const image = await media.register(data);
+	const another = await media.register(
+		Buffer.from("47494638396101000100000000", "hex"),
+	);
+	const exportBlobs = vi.spyOn(media, "exportBlobs");
+	const commits: ChangeBatch[] = [];
+	const first = createRunner({
+		tools,
+		env: createMemoryEnvironment({ "i.gif": data }),
+		media,
+		provider: createMockProvider([
+			{
+				events: [
+					{ type: "reasoning_delta", itemId: "r1", delta: "summary" },
+					{
+						type: "reasoning_delta",
+						itemId: "r1",
+						delta: "",
+						encryptedContent: "opaque1",
+					},
+					{
+						type: "reasoning_delta",
+						itemId: "r2",
+						delta: "",
+						encryptedContent: "opaque2",
+					},
+				],
+				toolCalls: [
+					call("pic", "read_image", { path: "i.gif" }),
+					call("q", "ui_text", question),
+				],
+			},
+		]),
+		persistence: {
+			async commit(batch) {
+				commits.push(batch);
+			},
+		},
+	});
+	const pause = await paused(first.run({ prompt: [another, another] }));
+	expect(
+		pause.events.filter((e) => e.type === "model.reasoning_delta"),
+	).toMatchObject([{ delta: "summary" }]);
+	expect(commits[0]?.checkpoint).toBe(pause.checkpoint);
+	expect(exportBlobs).toHaveBeenCalledExactlyOnceWith(
+		[another.mediaId, image.mediaId],
+		undefined,
+	);
+	expect(pause.checkpoint.mediaBlobs?.map((b) => b.mediaId)).toEqual([
+		another.mediaId,
+		image.mediaId,
+	]);
+	await first.close();
+	media.clear();
+	const serialized = JSON.stringify(pause.checkpoint);
+	const checkpoint: RunCheckpoint = JSON.parse(serialized);
+	const resolutions = [answer(checkpoint, { kind: "text", value: "yes" })];
+	const fresh = createMediaService();
+	const env = createMemoryEnvironment();
+	const read = vi.spyOn(env, "readFileBytes");
+	const fetch = vi.fn<typeof globalThis.fetch>(
+		async () =>
+			new Response(
+				'data: {"type":"response.output_text.delta","delta":"ok"}\n\ndata: {"type":"response.completed"}\n\n',
+			),
+	);
+	const next = createRunner({
+		tools,
+		media: fresh,
+		env,
+		provider: new ResponsesProvider({
+			baseUrl: "https://host/v1",
+			model: "test",
+			fetch,
+			replayReasoning: true,
+		}),
+	});
+	const result = await next.run({ checkpoint, resolutions }).result;
+	expect(result).toMatchObject({ status: "completed", text: "ok" });
+	expect(read).not.toHaveBeenCalled();
+	const { input } = JSON.parse(String(fetch.mock.calls[0]?.[1]?.body));
+	expect(input).toMatchObject([
+		{
+			role: "user",
+			content: [{ type: "input_image" }, { type: "input_image" }],
+		},
+		{
+			type: "reasoning",
+			id: "r1",
+			summary: [{ type: "summary_text", text: "summary" }],
+			encrypted_content: "opaque1",
+		},
+		{ type: "reasoning", id: "r2", summary: [], encrypted_content: "opaque2" },
+		{ type: "function_call", call_id: "pic" },
+		{ type: "function_call", call_id: "q" },
+		{
+			type: "function_call_output",
+			call_id: "pic",
+			output: [{ type: "input_text" }, { type: "input_image", image_url: url }],
+		},
+		{ type: "function_call_output", call_id: "q" },
+	]);
+	await next.close();
+	for (const media of [undefined, createMediaService({ maxEntries: 1 })]) {
+		const runner = createRunner({
+			media,
+			tools,
+			env: createMemoryEnvironment(),
+			provider: createMockProvider([]),
+		});
+		const handle = runner.run({ checkpoint, resolutions });
+		await expect(handle.result).rejects.toMatchObject({ code: "MEDIA_ERROR" });
+		expect(await drain(handle)).toEqual([]);
+		await runner.close();
+	}
 });

@@ -3,6 +3,7 @@ import {
 	DEFAULT_MAX_READ_BYTES,
 	DEFAULT_READ_LIMIT,
 } from "../environment/index.js";
+import { DagentError, MAX_SINGLE_MEDIA_BLOB_BYTES } from "../protocol/index.js";
 import { defineTool, type Tool, type ToolResultOutput } from "./types.js";
 
 function output(text: string, isError = false): ToolResultOutput {
@@ -77,6 +78,32 @@ export function createWorkspaceTools({
 				return output(
 					JSON.stringify(await env.grep(query, { ...options, signal })),
 				);
+			},
+		}),
+		defineTool({
+			name: "read_image",
+			description: "Load an image from the workspace.",
+			parallelSafe: true,
+			schema: z.object({ path }),
+			async execute({ path }, { env, signal, media }) {
+				if (!media)
+					throw new DagentError("MEDIA_ERROR", "Media service required");
+				const { data } = await env.readFileBytes(path, {
+					maxBytes: MAX_SINGLE_MEDIA_BLOB_BYTES,
+					signal,
+				});
+				const image = await media.register(data);
+				const size =
+					image.width && image.height ? `, ${image.width}x${image.height}` : "";
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Image loaded from ${path} (${image.mimeType}${size})`,
+						},
+						image,
+					],
+				};
 			},
 		}),
 	];

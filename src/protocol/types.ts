@@ -21,6 +21,8 @@ export interface ReasoningBlock {
 	readonly type: "reasoning";
 	readonly text: string;
 	readonly encrypted?: boolean;
+	readonly id?: string;
+	readonly encryptedContent?: string;
 }
 export interface UserMessage {
 	readonly role: "user";

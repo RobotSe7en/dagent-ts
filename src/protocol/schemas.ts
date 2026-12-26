@@ -60,6 +60,8 @@ const assistant = z.object({
 				type: z.literal("reasoning"),
 				text: z.string(),
 				encrypted: z.boolean().optional(),
+				id: id.optional(),
+				encryptedContent: z.string().optional(),
 			}),
 		]),
 	),
