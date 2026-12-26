@@ -1,0 +1,24 @@
+{
+	"$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+	"files": { "includes": ["**", "!dist", "!node_modules", "!coverage"] },
+	"markdown": { "formatter": { "enabled": false } },
+	"linter": {
+		"enabled": true,
+		"domains": { "project": "recommended", "types": "recommended" },
+		"rules": {
+			"preset": "recommended",
+			"nursery": { "noFloatingPromises": "error" },
+			"correctness": {
+				"noUnusedVariables": {
+					"level": "error",
+					"options": { "ignoreUsingDeclarations": true }
+				}
+			},
+			"style": { "useImportType": "error" },
+			"suspicious": {
+				"noExplicitAny": "error",
+				"noEmptyBlockStatements": "error"
+			}
+		}
+	}
+}
