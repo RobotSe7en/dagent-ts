@@ -21,4 +21,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - run: >
-          node --input-type=module -e "import * as d from './dist/index.js'; import * as t from './dist/testing/index.js'; if (!Object.keys(d).length || !Object.keys(t).length) process.exit(1); console.log(Object.keys(d).length, Object.keys(t).length);"
+          node --input-type=module -e "
+          for (const entry of ['index', 'testing/index', 'mcp/index', 'skills/index']) {
+            const api = await import('./dist/' + entry + '.js');
+            if (!Object.keys(api).length) throw new Error('Empty entry ' + entry);
+            console.log(entry, Object.keys(api).length);
+          }"

@@ -56,6 +56,63 @@ function walk(node: ts.Node, visit: (node: ts.Node) => void) {
 	visit(node);
 	node.forEachChild((n) => walk(n, visit));
 }
+function checkSkillFs(source: ts.SourceFile, imports: ts.StringLiteralLike[]) {
+	const opens = new Set<string>();
+	const constants = new Set<string>();
+	const failures: string[] = [];
+	for (const spec of imports) {
+		const clause = ts.isImportDeclaration(spec.parent)
+			? spec.parent.importClause
+			: undefined;
+		const bindings = clause?.namedBindings;
+		if (clause?.name || !bindings || !ts.isNamedImports(bindings)) {
+			failures.push("only named fs imports allowed");
+			continue;
+		}
+		const allowedNames = spec.text.endsWith("/promises")
+			? ["lstat", "open", "readdir", "realpath", "stat"]
+			: ["constants"];
+		for (const item of bindings.elements) {
+			const original = (item.propertyName ?? item.name).text;
+			if (!allowedNames.includes(original)) failures.push(original);
+			if (original === "open") opens.add(item.name.text);
+			if (original === "constants") constants.add(item.name.text);
+		}
+	}
+	function flag(node: ts.Node | undefined, name: string) {
+		return (
+			node &&
+			ts.isPropertyAccessExpression(node) &&
+			ts.isIdentifier(node.expression) &&
+			constants.has(node.expression.text) &&
+			node.name.text === name
+		);
+	}
+	walk(source, (n) => {
+		if (
+			!ts.isIdentifier(n) ||
+			!opens.has(n.text) ||
+			ts.isImportSpecifier(n.parent)
+		)
+			return;
+		const call = n.parent;
+		const flags =
+			ts.isCallExpression(call) && call.expression === n
+				? call.arguments[1]
+				: undefined;
+		if (flag(flags, "O_RDONLY")) return;
+		if (
+			flags &&
+			ts.isBinaryExpression(flags) &&
+			flags.operatorToken.kind === ts.SyntaxKind.BarToken &&
+			flag(flags.left, "O_RDONLY") &&
+			flag(flags.right, "O_NOFOLLOW")
+		)
+			return;
+		failures.push("expected direct read-only open");
+	});
+	return failures.map((reason) => `${source.fileName} ${reason}`);
+}
 interface Edge {
 	file: string;
 	from: string;
@@ -70,6 +127,7 @@ const violations: string[] = [];
 for (const source of prod) {
 	const file = source.fileName;
 	const from = moduleOf(file);
+	const skillFsImports: ts.StringLiteralLike[] = [];
 	function record(
 		expr: ts.Node | undefined,
 		typeOnly = false,
@@ -80,6 +138,8 @@ for (const source of prod) {
 			return;
 		}
 		const spec = expr.text;
+		if (from === "skills" && /^(?:node:)?fs(?:\/promises)?$/.test(spec))
+			skillFsImports.push(expr);
 		const target = spec.startsWith(".")
 			? path.posix.join(path.posix.dirname(file), spec).replace(/\.js$/, ".ts")
 			: undefined;
@@ -143,6 +203,8 @@ for (const source of prod) {
 		)
 			violations.push(file);
 	});
+	if (skillFsImports.length)
+		violations.push(...checkSkillFs(source, skillFsImports));
 }
 it("1. requires sibling entry points and resolvable local imports", () => {
 	for (const e of edges) {
@@ -191,6 +253,39 @@ it("5. isolates optional dependencies", () => {
 		}
 		if (e.spec.startsWith("@modelcontextprotocol/")) expect(e.from).toBe("mcp");
 	}
+});
+it("rejects write flags, aliases of write APIs and indirect fs imports in skills", () => {
+	function audit(code: string) {
+		const source = ts.createSourceFile(
+			"skill.ts",
+			code,
+			ts.ScriptTarget.Latest,
+			true,
+		);
+		const imports: ts.StringLiteralLike[] = [];
+		walk(source, (n) => {
+			if (
+				ts.isStringLiteralLike(n) &&
+				/^(?:node:)?fs(?:\/promises)?$/.test(n.text)
+			)
+				imports.push(n);
+		});
+		return checkSkillFs(source, imports);
+	}
+	const prefix =
+		'import {constants as c} from "fs"; import {open as read} from "node:fs/promises";';
+	expect(audit(`${prefix}read(path, c.O_RDONLY | c.O_NOFOLLOW)`)).toEqual([]);
+	for (const code of [
+		'import {writeFile as stat} from "fs/promises"',
+		'import fs from "node:fs"',
+		'import * as fs from "fs"',
+		'import("node:fs/promises")',
+		'export {stat} from "node:fs/promises"',
+		`${prefix}read(path, "w")`,
+		`${prefix}read(path, c.O_RDONLY | c.O_CREAT)`,
+		`${prefix}const write = read`,
+	])
+		expect(audit(code), code).not.toEqual([]);
 });
 it("6. protects every barrel and the loaded root API", async () => {
 	for (const s of prod.filter((s) => s.fileName.endsWith("/index.ts"))) {
@@ -246,7 +341,12 @@ it("8. detects file and module cycles including type imports", () => {
 });
 it("9. maps every published JS and declaration pair to its TS entry", () => {
 	const manifest = JSON.parse(readFileSync("package.json", "utf8"));
-	expect(Object.keys(manifest.exports).sort()).toEqual([".", "./testing"]);
+	expect(Object.keys(manifest.exports).sort()).toEqual([
+		".",
+		"./mcp",
+		"./skills",
+		"./testing",
+	]);
 	for (const [key, entry] of Object.entries(manifest.exports)) {
 		const stem = key === "." ? "index" : `${key.slice(2)}/index`;
 		expect(entry).toEqual({
