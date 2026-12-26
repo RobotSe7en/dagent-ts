@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
+	createUiTools,
 	createWorkspaceTools,
 	DagentError,
 	defineTool,
@@ -173,4 +174,43 @@ it("edits the whole file preserving UTF-8, CRLF, final newline and literal repla
 	);
 	for (const path of ["bad", "binary"])
 		expect((await call("edit_file", { ...args, path })).isError).toBe(true);
+});
+
+it("declares exclusive UI tools, validates options and requires a channel outside the runner", async () => {
+	const tools = createUiTools();
+	expect(tools.map((t) => t.name)).toEqual([
+		"ui_confirm",
+		"ui_text",
+		"ui_select",
+	]);
+	const question = { title: "Choose", message: "Pick one" };
+	const option = { label: "A", value: "a" };
+	for (const tool of tools) {
+		expect(tool.parallelSafe).toBe(false);
+		expect(tool.uiSpec).toBeDefined();
+		const args = tool.parseArgs(
+			JSON.stringify({ ...question, options: [option] }),
+		);
+		await expect(
+			tool.execute(args, {
+				env: createMemoryEnvironment(),
+				signal: new AbortController().signal,
+				toolCallId: "id",
+			}),
+		).rejects.toMatchObject({
+			code: "INVALID_STATE",
+			message: "UI channel required",
+		});
+		if (tool.name === "ui_select") {
+			for (const options of [
+				[],
+				[option, option],
+				[{ ...option, label: "" }],
+				[{ ...option, value: "" }],
+			])
+				expect(() =>
+					tool.parseArgs(JSON.stringify({ ...question, options })),
+				).toThrow(expect.objectContaining({ code: "INVALID_ARGUMENT" }));
+		}
+	}
 });

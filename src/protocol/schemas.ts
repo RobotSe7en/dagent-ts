@@ -4,6 +4,8 @@ import type {
 	ConversationState,
 	InterruptResolution,
 	RunCheckpoint,
+	UiAnswer,
+	UiPrompt,
 } from "./types.js";
 
 export const MAX_SINGLE_MEDIA_BLOB_BYTES = 10 * 1024 * 1024;
@@ -84,6 +86,14 @@ export const ConversationStateSchema = z.object({
 	summary: z.string().optional(),
 });
 
+export const UiSelectOptionsSchema = z
+	.array(z.object({ value: id, label: id, description: z.string().optional() }))
+	.min(1)
+	.refine(
+		(options) =>
+			new Set(options.map((option) => option.value)).size === options.length,
+		"Duplicate UI option value",
+	);
 const prompt = { id, title: z.string(), message: z.string() };
 const uiPrompt = z.discriminatedUnion("kind", [
 	z.object({
@@ -100,13 +110,7 @@ const uiPrompt = z.discriminatedUnion("kind", [
 	z.object({
 		...prompt,
 		kind: z.literal("select"),
-		options: z.array(
-			z.object({
-				value: z.string(),
-				label: z.string(),
-				description: z.string().optional(),
-			}),
-		),
+		options: UiSelectOptionsSchema,
 		multiple: z.boolean().optional(),
 	}),
 ]);
@@ -123,6 +127,15 @@ const interrupt = z.discriminatedUnion("kind", [
 	z.object({ kind: z.literal("ui"), ...toolRef, prompt: uiPrompt }),
 ]);
 const cancelled = z.boolean().optional();
+const uiAnswer = z.discriminatedUnion("kind", [
+	z.object({ kind: z.literal("confirm"), value: z.boolean(), cancelled }),
+	z.object({ kind: z.literal("text"), value: z.string(), cancelled }),
+	z.object({
+		kind: z.literal("select"),
+		value: z.union([z.string(), z.array(z.string())]),
+		cancelled,
+	}),
+]);
 export const InterruptResolutionSchema = z.discriminatedUnion("kind", [
 	z.object({
 		id,
@@ -130,26 +143,33 @@ export const InterruptResolutionSchema = z.discriminatedUnion("kind", [
 		approved: z.boolean(),
 		reason: z.string().optional(),
 	}),
-	z.object({
-		id,
-		kind: z.literal("ui"),
-		answer: z.discriminatedUnion("kind", [
-			z.object({ kind: z.literal("confirm"), value: z.boolean(), cancelled }),
-			z.object({ kind: z.literal("text"), value: z.string(), cancelled }),
-			z.object({
-				kind: z.literal("select"),
-				value: z.union([z.string(), z.array(z.string())]),
-				cancelled,
-			}),
-		]),
-	}),
+	z.object({ id, kind: z.literal("ui"), answer: uiAnswer }),
 ]);
+export function validateUiAnswer(prompt: UiPrompt, raw: unknown): UiAnswer {
+	const answer = parse(uiAnswer, raw);
+	if (answer.kind !== prompt.kind)
+		throw new DagentError("INVALID_ARGUMENT", "UI answer kind mismatch");
+	if (prompt.kind === "select" && answer.kind === "select") {
+		const { value } = answer;
+		if (Array.isArray(value) !== (prompt.multiple ?? false))
+			throw new DagentError("INVALID_ARGUMENT", "Invalid UI selection shape");
+		if (answer.cancelled) return answer;
+		const values = typeof value === "string" ? [value] : value;
+		const allowed = new Set(prompt.options.map((option) => option.value));
+		if (
+			new Set(values).size !== values.length ||
+			values.some((item) => !allowed.has(item))
+		)
+			throw new DagentError("INVALID_ARGUMENT", "Invalid UI selection");
+	}
+	return answer;
+}
 const pendingBatch = z
 	.object({
-		turn: count,
+		turn: positive,
 		assistantMessage: assistant,
 		completedResults: z.array(tool),
-		pendingInterrupts: z.array(interrupt),
+		pendingInterrupts: z.array(interrupt).min(1),
 	})
 	.superRefine((batch, ctx) => {
 		const calls = batch.assistantMessage.toolCalls ?? [];
@@ -167,7 +187,13 @@ const pendingBatch = z
 				});
 			remaining.delete(result.toolCallId);
 		}
+		const requestIds = new Set<string>();
 		for (const request of batch.pendingInterrupts) {
+			const requestId =
+				request.kind === "approval" ? request.approval.id : request.prompt.id;
+			if (requestIds.has(requestId))
+				ctx.addIssue({ code: "custom", message: "Duplicate interrupt ID" });
+			requestIds.add(requestId);
 			const ref = request.kind === "approval" ? request.approval : request;
 			if (remaining.get(ref.toolCallId) !== ref.toolName)
 				ctx.addIssue({
@@ -195,6 +221,11 @@ export const RunCheckpointSchema = z
 		mediaBlobs: z.array(MediaBlobSchema).optional(),
 	})
 	.superRefine((checkpoint, ctx) => {
+		if (
+			checkpoint.pendingBatch &&
+			checkpoint.pendingBatch.turn !== checkpoint.turn
+		)
+			ctx.addIssue({ code: "custom", message: "Pending turn mismatch" });
 		if (
 			(checkpoint.mediaBlobs ?? []).reduce(
 				(n, b) => n + size(b.dataBase64),

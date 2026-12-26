@@ -7,9 +7,7 @@ import {
 	createWorkspaceTools,
 	DagentError,
 	defineTool,
-	type RunEvent,
-	type RunHandle,
-	type ToolCall,
+	executeToolBatch,
 	type ToolExecutionContext,
 	ToolRegistry,
 } from "../src/index.js";
@@ -18,14 +16,8 @@ import {
 	createMockProvider,
 } from "../src/testing/index.js";
 
-async function drain(handle: RunHandle) {
-	const events: RunEvent[] = [];
-	for await (const event of handle.events) events.push(event);
-	return events;
-}
-function call(id: string, name: string, args: unknown = {}): ToolCall {
-	return { id, name, argumentsJson: JSON.stringify(args) };
-}
+import { call, drain } from "./runtime-helpers.js";
+
 function action(
 	name: string,
 	parallelSafe: boolean,
@@ -611,5 +603,209 @@ it("appends text and validated parts without rewriting history or cloning tool s
 		]);
 		expect(conversation.messages).toEqual([history]);
 	}
+	await runner.close();
+});
+
+it("accepts early steering in FIFO order and rejects invalid, full, cancelled and closed queues", async () => {
+	const provider = createMockProvider([{ text: "ok" }]);
+	const runner = createRunner({
+		provider,
+		env: createMemoryEnvironment(),
+		maxSteeringQueueSize: 2,
+	});
+	const handle = runner.run({ prompt: "start" });
+	for (const invalid of [
+		"  ",
+		[],
+		[{ type: "text" as const, text: " " }],
+		[{ type: "image" as const, mediaId: "", mimeType: "image/png" }],
+	])
+		expect(() => handle.steer(invalid)).toThrow(
+			expect.objectContaining({ code: "INVALID_ARGUMENT" }),
+		);
+	const part = { type: "text" as const, text: "second" };
+	handle.steer("first");
+	handle.steer([part]);
+	part.text = "changed";
+	expect(() => handle.steer("full")).toThrow(
+		expect.objectContaining({ code: "INVALID_STATE" }),
+	);
+	const events = await drain(handle);
+	expect(events[1]).toMatchObject({ type: "steering.drained", count: 2 });
+	expect(provider.requests[0]?.messages.map((m) => m.content[0])).toEqual(
+		["start", "first", "second"].map((text) => ({ type: "text", text })),
+	);
+	expect(() => handle.steer("late")).toThrow(
+		expect.objectContaining({ code: "INVALID_STATE" }),
+	);
+	const cancelled = runner.run({ prompt: "cancel" });
+	cancelled.abort();
+	expect(() => cancelled.steer("late")).toThrow(
+		expect.objectContaining({ code: "INVALID_STATE" }),
+	);
+	await expect(cancelled.result).rejects.toMatchObject({ code: "ABORTED" });
+	await runner.close();
+	const closed = runner.run({ prompt: "closed" });
+	expect(() => closed.steer("late")).toThrow(
+		expect.objectContaining({ code: "INVALID_STATE" }),
+	);
+	await expect(closed.result).rejects.toMatchObject({ code: "INVALID_STATE" });
+});
+
+it.each([1, 2])(
+	"drains steering queued while streaming pure text with maxTurns=%i",
+	async (maxTurns) => {
+		const ready = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const mock = createMockProvider([{ text: "first" }, { text: "second" }]);
+		const provider: typeof mock = {
+			...mock,
+			async *stream(input) {
+				for await (const event of mock.stream(input)) {
+					yield event;
+					if (event.type === "text_delta" && event.delta === "first") {
+						ready.resolve();
+						await gate.promise;
+					}
+				}
+			},
+		};
+		const runner = createRunner({
+			provider,
+			env: createMemoryEnvironment(),
+			maxTurns,
+		});
+		const handle = runner.run({ prompt: "go" });
+		await ready.promise;
+		handle.steer("follow up");
+		gate.resolve();
+		const events = await drain(handle);
+		expect(events.filter((e) => e.type === "steering.drained")).toMatchObject([
+			{ count: 1, turn: 1 },
+		]);
+		expect(mock.requests).toHaveLength(maxTurns);
+		if (maxTurns === 1) {
+			expect(await handle.result).toMatchObject({
+				status: "failed",
+				error: { code: "INVALID_STATE", details: { maxTurns, turns: 1 } },
+			});
+		} else {
+			expect(await handle.result).toMatchObject({
+				status: "completed",
+				text: "second",
+				turns: 2,
+			});
+			expect(mock.requests[1]?.messages.slice(-2)).toMatchObject([
+				{ role: "assistant", content: [{ text: "first" }] },
+				{ role: "user", content: [{ text: "follow up" }] },
+			]);
+		}
+		await runner.close();
+	},
+);
+
+it("runs at most eight default parallel tools and preserves the exclusive barrier and result order", async () => {
+	const gate = Promise.withResolvers<void>();
+	const ready = Promise.withResolvers<void>();
+	let running = 0,
+		peak = 0;
+	const trace: string[] = [];
+	const read = action("read", true, async ({ toolCallId }) => {
+		peak = Math.max(peak, ++running);
+		if (running === 8) ready.resolve();
+		await gate.promise;
+		trace.push(toolCallId);
+		running--;
+	});
+	const write = action("write", false, async () => {
+		trace.push(`write ${running}`);
+	});
+	const calls = [
+		...Array.from({ length: 10 }, (_, i) => call(String(i), "read")),
+		call("w", "write"),
+		call("tail", "read"),
+	];
+	const provider = createMockProvider([{ toolCalls: calls }, { text: "ok" }]);
+	const runner = createRunner({
+		provider,
+		env: createMemoryEnvironment(),
+		tools: [read, write],
+	});
+	const handle = runner.run({ prompt: "read" });
+	await ready.promise;
+	expect(running).toBe(8);
+	gate.resolve();
+	expect(await handle.result).toMatchObject({ status: "completed" });
+	expect(peak).toBe(8);
+	expect(trace.slice(-2)).toEqual(["write 0", "tail"]);
+	expect(
+		provider.requests[1]?.messages
+			.filter((m) => m.role === "tool")
+			.map((m) => m.toolCallId),
+	).toEqual(calls.map((c) => c.id));
+	await runner.close();
+});
+
+it("rejects duplicate model IDs and invalid direct batch IDs before approval or execution", async () => {
+	const calls = [call("same", "write"), call("same", "write")];
+	const execute = vi.fn(async () => undefined);
+	const evaluate = vi.fn(() => true);
+	const tool = action("write", false, execute);
+	const env = createMemoryEnvironment();
+	const runner = createRunner({
+		provider: createMockProvider([{ toolCalls: calls }]),
+		env,
+		tools: [tool],
+		approvalPolicy: { evaluate },
+	});
+	const handle = runner.run({ prompt: "go" });
+	expect(await handle.result).toMatchObject({
+		status: "failed",
+		error: { code: "PROVIDER_STREAM", message: "Duplicate tool call ID" },
+	});
+	expect((await drain(handle)).map((e) => e.type)).toEqual([
+		"run.started",
+		"turn.started",
+		"turn.completed",
+		"run.failed",
+	]);
+	for (const toolCalls of [calls, [call("", "write")]])
+		await expect(
+			executeToolBatch({
+				toolCalls,
+				toolsSnapshot: new Map([[tool.name, tool]]),
+				runId: "r",
+				turn: 1,
+				env,
+				approvalPolicy: { evaluate },
+				emit: async () => undefined,
+				signal: new AbortController().signal,
+			}),
+		).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+	expect(execute).not.toHaveBeenCalled();
+	expect(evaluate).not.toHaveBeenCalled();
+	await runner.close();
+});
+
+it("rejects invalid static limits on construction and per-run limits in preflight", async () => {
+	const config = {
+		provider: createMockProvider([]),
+		env: createMemoryEnvironment(),
+	};
+	for (const limits of [
+		{ maxTurns: 0 },
+		{ maxToolConcurrency: 1.5 },
+		{ maxSteeringQueueSize: -1 },
+		{ eventChannelCapacity: Infinity },
+	])
+		expect(() => createRunner({ ...config, ...limits })).toThrow(
+			expect.objectContaining({ code: "INVALID_ARGUMENT" }),
+		);
+	const runner = createRunner(config);
+	const handle = runner.run({ prompt: "go", maxTurns: 0 });
+	await expect(handle.result).rejects.toMatchObject({
+		code: "INVALID_ARGUMENT",
+	});
+	expect(await drain(handle)).toEqual([]);
 	await runner.close();
 });

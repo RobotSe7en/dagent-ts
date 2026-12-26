@@ -172,3 +172,42 @@ it("checks base64 syntax and decoded per-item and aggregate quotas", () => {
 		}).success,
 	).toBe(false);
 });
+
+it("checks pending turn, nonempty requests, unique request IDs and select options", () => {
+	const duplicateId = {
+		...ui,
+		toolCallId: "a",
+		prompt: { ...ui.prompt, id: approval.approval.id },
+	};
+	for (const patch of [
+		{ turn: 2 },
+		{ turn: 0, pendingBatch: { ...batch, turn: 0 } },
+		{ pendingBatch: { ...batch, pendingInterrupts: [] } },
+		{
+			pendingBatch: {
+				...batch,
+				completedResults: [],
+				pendingInterrupts: [duplicateId, approval],
+			},
+		},
+	]) {
+		expect(() => parseRunCheckpoint({ ...checkpoint, ...patch })).toThrow(
+			expect.objectContaining({ code: "INVALID_ARGUMENT" }),
+		);
+	}
+	const item = { label: "A", value: "a" };
+	for (const options of [
+		[],
+		[item, item],
+		[{ ...item, label: "" }],
+		[{ ...item, value: "" }],
+	]) {
+		const select = { ...ui, prompt: { ...ui.prompt, kind: "select", options } };
+		expect(() =>
+			parseRunCheckpoint({
+				...checkpoint,
+				pendingBatch: { ...batch, pendingInterrupts: [select] },
+			}),
+		).toThrow(DagentError);
+	}
+});

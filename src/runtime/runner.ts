@@ -1,53 +1,51 @@
+import { assembleSystemPrompt } from "../context/index.js";
 import {
-	assembleSystemPrompt,
-	type Compactor,
-	prepareContext,
-} from "../context/index.js";
-import type { ExecutionEnvironment } from "../environment/index.js";
-import {
-	addTokenUsage,
 	aggregateErrors,
 	type ConversationState,
 	DagentError,
-	EMPTY_TOKEN_USAGE,
-	type ImagePart,
-	type MediaService,
+	type InterruptResolution,
 	parseConversationState,
+	parseRunCheckpoint,
+	type RunCheckpoint,
 	type RunEvent,
 	type RunOutcome,
-	type TextPart,
-	type TokenUsage,
 	throwIfAborted,
 	toDagentError,
 } from "../protocol/index.js";
 import {
-	collectModelResponse,
-	type ModelProvider,
-	type ToolDefinition,
-} from "../provider/index.js";
-import { type Tool, type ToolProvider, ToolRegistry } from "../tools/index.js";
+	type Tool,
+	type ToolProvider,
+	ToolRegistry,
+	type UiChannel,
+} from "../tools/index.js";
 import { AsyncChannel } from "./channel.js";
-import type { AgentLoop, LoopContext } from "./context.js";
-import { executeToolBatch } from "./dispatcher.js";
+import {
+	type AgentLoop,
+	type LoopContext,
+	type LoopServices,
+	runLoop,
+} from "./context.js";
+import { prepareResume } from "./interactions.js";
 import { ReactLoop } from "./react-loop.js";
+import { SteeringQueue, type UserInput, userMessage } from "./steering.js";
 
-export interface RunnerConfig {
-	readonly provider: ModelProvider;
-	readonly env: ExecutionEnvironment;
+export interface RunnerConfig extends LoopServices {
 	readonly tools?: ToolRegistry | readonly Tool[];
 	readonly toolProviders?: readonly ToolProvider[];
 	readonly systemPrompt?: string;
 	readonly useDefaultSystemPrompt?: boolean;
 	readonly loop?: AgentLoop;
-	readonly compactor?: Compactor;
-	readonly media?: MediaService;
+	readonly ui?: UiChannel;
 	readonly maxTurns?: number;
-	readonly maxToolConcurrency?: number;
+	readonly maxSteeringQueueSize?: number;
 	readonly eventChannelCapacity?: number;
 }
 export interface RunInput {
-	readonly prompt?: string | readonly (TextPart | ImagePart)[];
+	readonly prompt?: UserInput;
 	readonly conversation?: ConversationState;
+	readonly checkpoint?: RunCheckpoint;
+	readonly resolutions?: readonly InterruptResolution[];
+	readonly ui?: UiChannel;
 	readonly allowedTools?: readonly string[];
 	readonly systemPrompt?: string;
 	readonly maxTurns?: number;
@@ -58,189 +56,49 @@ export interface RunHandle {
 	readonly runId: string;
 	readonly events: AsyncIterable<RunEvent>;
 	readonly result: Promise<RunOutcome>;
+	/** Queue input for this active run. Undrained steering is not part of a checkpoint. */
+	readonly steer: (message: UserInput) => void;
 	readonly abort: (reason?: string) => void;
 }
-type Outcome = Exclude<RunOutcome, { status: "paused" }>;
 
-function initialConversation({
-	conversation,
-	prompt,
-}: RunInput): ConversationState {
-	const state =
-		conversation === undefined
+function initialState(input: RunInput, runId: string, maxTurns: number) {
+	if (!Number.isSafeInteger(maxTurns) || maxTurns < 1)
+		throw new DagentError("INVALID_ARGUMENT", "Invalid maxTurns");
+	const checkpoint =
+		input.checkpoint === undefined
+			? undefined
+			: parseRunCheckpoint(input.checkpoint);
+	if (
+		(input.runId !== undefined && input.runId !== runId) ||
+		(checkpoint && runId !== checkpoint.runId)
+	)
+		throw new DagentError("INVALID_ARGUMENT", "Invalid or mismatched run ID");
+	if (
+		checkpoint &&
+		(input.conversation !== undefined ||
+			checkpoint.turn > maxTurns ||
+			(checkpoint.pendingBatch && input.prompt !== undefined))
+	)
+		throw new DagentError("INVALID_ARGUMENT", "Incompatible checkpoint input");
+
+	const baseline =
+		checkpoint?.conversation ??
+		(input.conversation === undefined
 			? { messages: [] }
-			: parseConversationState(conversation);
-	if (typeof prompt === "string") {
-		if (prompt.trim())
-			return {
-				...state,
-				messages: [
-					...state.messages,
-					{ role: "user", content: [{ type: "text", text: prompt }] },
-				],
-			};
-	} else if (prompt?.length) {
-		const addition = parseConversationState({
-			messages: [{ role: "user", content: prompt }],
-		});
-		return { ...state, messages: [...state.messages, ...addition.messages] };
-	}
-	if (!state.messages.length)
+			: parseConversationState(input.conversation));
+	const { prompt } = input;
+	let conversation = baseline;
+	if (prompt && (typeof prompt === "string" ? prompt.trim() : prompt.length))
+		conversation = {
+			...baseline,
+			messages: [...baseline.messages, userMessage(prompt)],
+		};
+	if (!conversation.messages.length && !checkpoint?.pendingBatch)
 		throw new DagentError(
 			"INVALID_ARGUMENT",
 			"A prompt or existing messages are required",
 		);
-	return state;
-}
-interface Session {
-	runId: string;
-	signal: AbortSignal;
-	conversation: ConversationState;
-	systemPrompt: string;
-	toolsSnapshot: ReadonlyMap<string, Tool>;
-	definitions: readonly ToolDefinition[];
-	emit: LoopContext["emit"];
-}
-async function runLoop(
-	config: RunnerConfig,
-	session: Session,
-	loop: AgentLoop,
-): Promise<Outcome> {
-	const {
-		signal,
-		runId,
-		conversation,
-		systemPrompt,
-		toolsSnapshot,
-		definitions: tools,
-		emit,
-	} = session;
-	const { provider, media, compactor, env } = config;
-	let turns = 0;
-	let usage = EMPTY_TOKEN_USAGE;
-	const ctx: LoopContext = {
-		runId,
-		signal,
-		conversation,
-		async emit(event) {
-			// Custom loops cannot enqueue more completions after cancellation.
-			throwIfAborted(signal);
-			await emit(event);
-		},
-		get usage() {
-			return usage;
-		},
-		executeToolCalls(message) {
-			return executeToolBatch({
-				toolCalls: message.toolCalls ?? [],
-				toolsSnapshot,
-				env,
-				signal,
-				media,
-				maxConcurrency: config.maxToolConcurrency,
-				emit,
-				turn: turns,
-				runId,
-			});
-		},
-		async callModel() {
-			throwIfAborted(signal);
-			const turn = turns + 1;
-			let finishReason = "error";
-			let turnUsage: TokenUsage | undefined;
-			await emit({ type: "turn.started", runId, turn, timestamp: Date.now() });
-			turns = turn;
-			try {
-				throwIfAborted(signal);
-				const prepared = await prepareContext({
-					systemPrompt,
-					conversation: ctx.conversation,
-					tools,
-					compactor,
-					signal,
-					usage,
-				});
-				ctx.conversation = prepared.conversation;
-				if (prepared.compactedMessageCount > 0)
-					await emit({
-						type: "context.compacted",
-						runId,
-						turn,
-						timestamp: Date.now(),
-						compactedMessageCount: prepared.compactedMessageCount,
-					});
-				throwIfAborted(signal);
-				const stream = provider.stream({
-					...ctx.conversation,
-					systemPrompt,
-					tools,
-					media,
-					signal,
-				});
-				const model = await collectModelResponse(stream, async (event) => {
-					throwIfAborted(signal);
-					if (event.type === "usage") {
-						usage = addTokenUsage(usage, event.usage);
-						turnUsage = addTokenUsage(
-							turnUsage ?? EMPTY_TOKEN_USAGE,
-							event.usage,
-						);
-					} else if (
-						event.type === "text_delta" ||
-						event.type === "reasoning_delta"
-					) {
-						await emit({
-							type:
-								event.type === "text_delta"
-									? "model.delta"
-									: "model.reasoning_delta",
-							runId,
-							turn,
-							timestamp: Date.now(),
-							delta: event.delta,
-						});
-						throwIfAborted(signal);
-					}
-				});
-				throwIfAborted(signal);
-				finishReason = model.finishReason;
-				return {
-					role: "assistant",
-					content: model.content,
-					...(model.toolCalls.length ? { toolCalls: model.toolCalls } : {}),
-				};
-			} catch (cause) {
-				if (signal.aborted || toDagentError(cause).code === "ABORTED")
-					finishReason = "aborted";
-				throw cause;
-			} finally {
-				await emit({
-					type: "turn.completed",
-					runId,
-					turn,
-					timestamp: Date.now(),
-					finishReason,
-					usage: turnUsage,
-				});
-			}
-		},
-	};
-	try {
-		const result = await loop.run(ctx);
-		throwIfAborted(signal);
-		return { ...result, runId, conversation: ctx.conversation, usage, turns };
-	} catch (cause) {
-		const error = toDagentError(cause);
-		const base = { runId, conversation: ctx.conversation, usage, turns };
-		if (signal.aborted || error.code === "ABORTED")
-			return {
-				...base,
-				status: "aborted",
-				reason:
-					typeof signal.reason === "string" ? signal.reason : error.message,
-			};
-		return { ...base, status: "failed", error };
-	}
+	return { checkpoint, baseline, conversation };
 }
 
 export class Runner {
@@ -251,6 +109,16 @@ export class Runner {
 	private closed = false;
 	private closing?: Promise<void>;
 	constructor(config: RunnerConfig) {
+		for (const key of [
+			"maxTurns",
+			"maxToolConcurrency",
+			"maxSteeringQueueSize",
+			"eventChannelCapacity",
+		] as const) {
+			const value = config[key];
+			if (value !== undefined && (!Number.isSafeInteger(value) || value < 1))
+				throw new DagentError("INVALID_ARGUMENT", `Invalid ${key}`);
+		}
 		this.config = config;
 		this.registry =
 			config.tools instanceof ToolRegistry ? config.tools : new ToolRegistry();
@@ -260,7 +128,11 @@ export class Runner {
 			this.registry.registerProvider(provider);
 	}
 	run(input: RunInput = {}): RunHandle {
-		const runId = input.runId ?? crypto.randomUUID();
+		const requestedId = input.runId ?? input.checkpoint?.runId;
+		const runId =
+			typeof requestedId === "string" && requestedId.trim()
+				? requestedId
+				: crypto.randomUUID();
 		if (this.closed) {
 			const events = new AsyncChannel<RunEvent>();
 			events.close();
@@ -268,7 +140,15 @@ export class Runner {
 				new DagentError("INVALID_STATE", "Runner closed"),
 			);
 			void result.catch(() => undefined);
-			return { events, result, runId, abort: () => undefined };
+			return {
+				events,
+				result,
+				runId,
+				abort: () => undefined,
+				steer() {
+					throw new DagentError("INVALID_STATE", "Runner closed");
+				},
+			};
 		}
 		const controller = new AbortController();
 		const abort = (reason?: string) => controller.abort(reason);
@@ -277,6 +157,10 @@ export class Runner {
 			this.shutdown.signal,
 			...(input.signal ? [input.signal] : []),
 		]);
+		const steering = new SteeringQueue(
+			signal,
+			this.config.maxSteeringQueueSize,
+		);
 		const events = new AsyncChannel<RunEvent>(
 			this.config.eventChannelCapacity,
 			abort,
@@ -298,10 +182,9 @@ export class Runner {
 		const result = Promise.resolve().then(async () => {
 			try {
 				throwIfAborted(input.signal);
-				const conversation = initialConversation(input);
-				const loop =
-					this.config.loop ??
-					new ReactLoop(input.maxTurns ?? this.config.maxTurns);
+				const maxTurns = input.maxTurns ?? this.config.maxTurns ?? 20;
+				const state = initialState(input, runId, maxTurns);
+				const loop = this.config.loop ?? new ReactLoop();
 				const allowed = input.allowedTools
 					? new Set(input.allowedTools)
 					: undefined;
@@ -310,6 +193,11 @@ export class Runner {
 					throw new DagentError("INVALID_STATE", "Runner closed");
 				throwIfAborted(signal);
 				const toolsSnapshot = this.registry.snapshot(allowed);
+				const resume = prepareResume(
+					state.checkpoint?.pendingBatch,
+					input.resolutions,
+					toolsSnapshot,
+				);
 				const definitions = this.registry.listDefinitions(allowed);
 				const systemPrompt = assembleSystemPrompt({
 					basePrompt: input.systemPrompt ?? this.config.systemPrompt,
@@ -325,7 +213,11 @@ export class Runner {
 					{
 						runId,
 						signal,
-						conversation,
+						...state,
+						resume,
+						steering,
+						maxTurns,
+						ui: input.ui ?? this.config.ui,
 						toolsSnapshot,
 						definitions,
 						systemPrompt,
@@ -335,6 +227,17 @@ export class Runner {
 				);
 				const base = { runId, timestamp: Date.now() };
 				switch (outcome.status) {
+					case "paused":
+						events.closeWith({ ...base, type: "run.paused", outcome }, [
+							...pending,
+							{
+								...base,
+								type: "interrupt.requested",
+								turn: outcome.checkpoint.turn,
+								interrupts: outcome.interrupts,
+							},
+						]);
+						break;
 					case "completed":
 						events.closeWith(
 							{ ...base, type: "run.completed", outcome },
@@ -353,6 +256,7 @@ export class Runner {
 				}
 				return outcome;
 			} catch (error) {
+				steering.close();
 				events.close();
 				throw toDagentError(error);
 			}
@@ -367,7 +271,13 @@ export class Runner {
 				this.activeRuns.delete(task);
 			});
 		this.activeRuns.add(task);
-		return { runId, result, events, abort };
+		return {
+			runId,
+			result,
+			events,
+			abort,
+			steer: (message) => steering.enqueue(message),
+		};
 	}
 	close() {
 		this.closed = true;

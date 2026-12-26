@@ -94,6 +94,8 @@ export async function collectModelResponse(
 	const toolCalls = [...calls].sort(([a], [b]) => a - b).map(([, c]) => c);
 	if (toolCalls.some((c) => !c.id || !c.name))
 		throw new DagentError("PROVIDER_STREAM", "Incomplete tool call");
+	if (new Set(toolCalls.map((call) => call.id)).size !== toolCalls.length)
+		throw new DagentError("PROVIDER_STREAM", "Duplicate tool call ID");
 	return {
 		content,
 		toolCalls,

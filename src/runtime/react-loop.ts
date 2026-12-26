@@ -1,35 +1,48 @@
 import {
+	type AssistantMessage,
 	DagentError,
 	extractAssistantText,
 	throwIfAborted,
 } from "../protocol/index.js";
 import type { AgentLoop, LoopContext, LoopOutcome } from "./context.js";
+
 export class ReactLoop implements AgentLoop {
-	private readonly maxTurns: number;
-	constructor(maxTurns = 20) {
-		if (!Number.isSafeInteger(maxTurns) || maxTurns < 1)
-			throw new DagentError("INVALID_ARGUMENT", "Invalid maxTurns");
-		this.maxTurns = maxTurns;
-	}
 	async run(ctx: LoopContext): Promise<LoopOutcome> {
-		const { maxTurns } = this;
-		for (let turn = 1; turn <= maxTurns; turn++) {
+		while (ctx.pendingBatch || ctx.turns < ctx.maxTurns) {
 			throwIfAborted(ctx.signal);
-			const message = await ctx.callModel();
+			const pending = ctx.pendingBatch;
+			let message: AssistantMessage;
+			if (pending) {
+				message = pending.assistantMessage;
+			} else {
+				await ctx.drainSteering();
+				message = await ctx.callModel();
+			}
+			if (!message.toolCalls?.length) {
+				ctx.conversation = {
+					...ctx.conversation,
+					messages: [...ctx.conversation.messages, message],
+				};
+				const count = await ctx.drainSteering({ closeIfEmpty: true });
+				await ctx.commitTurn();
+				if (!count)
+					return { status: "completed", text: extractAssistantText(message) };
+				continue;
+			}
+
+			const batch = pending
+				? await ctx.resumePendingBatch()
+				: await ctx.executeToolCalls(message);
+			if (batch.status === "paused") return batch;
 			ctx.conversation = {
 				...ctx.conversation,
-				messages: [...ctx.conversation.messages, message],
+				messages: [...ctx.conversation.messages, message, ...batch.results],
 			};
-			if (!message.toolCalls?.length)
-				return { status: "completed", text: extractAssistantText(message) };
-			const results = await ctx.executeToolCalls(message);
-			ctx.conversation = {
-				...ctx.conversation,
-				messages: [...ctx.conversation.messages, ...results],
-			};
+			await ctx.drainSteering();
+			await ctx.commitTurn();
 		}
 		throw new DagentError("INVALID_STATE", "Maximum turns exceeded", {
-			details: { maxTurns, turns: maxTurns },
+			details: { maxTurns: ctx.maxTurns, turns: ctx.turns },
 		});
 	}
 }

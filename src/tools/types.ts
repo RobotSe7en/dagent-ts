@@ -34,12 +34,24 @@ export interface ToolResultOutput {
 	readonly metadata?: Readonly<Record<string, unknown>>;
 	readonly cursor?: ResultCursor;
 }
+/** Declarative UI calls can suspend before execution and finish from an answer alone. */
+export interface ToolUiSpec<TInput = unknown> {
+	readonly buildPrompt: BivariantCallback<
+		{ readonly input: TInput; readonly id: string },
+		UiPrompt
+	>;
+	readonly formatAnswer: (
+		prompt: UiPrompt,
+		answer: UiAnswer,
+	) => ToolResultOutput;
+}
 export interface Tool<TInput = unknown> {
 	readonly name: string;
 	readonly description: string;
 	readonly inputSchema: Readonly<Record<string, unknown>>;
 	readonly parallelSafe: boolean;
 	readonly needsApproval?: boolean | BivariantCallback<TInput, boolean>;
+	readonly uiSpec?: ToolUiSpec<TInput>;
 	parseArgs(rawJson: string): TInput;
 	execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolResultOutput>;
 }
@@ -49,7 +61,10 @@ export interface ToolProvider {
 	dispose?(): Promise<void>;
 }
 export interface ToolSpec<T>
-	extends Pick<Tool<T>, "name" | "description" | "execute" | "needsApproval"> {
+	extends Pick<
+		Tool<T>,
+		"name" | "description" | "execute" | "needsApproval" | "uiSpec"
+	> {
 	readonly schema: z.ZodType<T>;
 	readonly parallelSafe?: boolean;
 }
@@ -71,6 +86,7 @@ export function defineTool<T>(spec: ToolSpec<T>): Tool<T> {
 		inputSchema,
 		parallelSafe: spec.parallelSafe ?? false,
 		needsApproval: spec.needsApproval,
+		uiSpec: spec.uiSpec,
 		execute: spec.execute,
 		parseArgs(rawJson) {
 			try {
