@@ -1,17 +1,37 @@
-# dagent-ts
+<p align="center">
+  <img src="https://raw.githubusercontent.com/RobotSe7en/dagent-ts/main/docs/assets/dagent-logo.svg" alt="dagent-ts" width="380">
+</p>
 
-面向 **Node.js `>=22.12.0` 原生 ESM + TypeScript** 的轻量、高内聚、可扩展 Agent Runtime SDK，默认以 **OpenAI 兼容协议直连 vLLM 等私有部署推理引擎** 为第一优先场景。核心运行时唯一生产依赖为 `zod@^4.2.0`。
+<p align="center">
+  <strong>Lightweight TypeScript Agent Runtime SDK for OpenAI-compatible &amp; private vLLM deployments.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/RobotSe7en/dagent-ts/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/RobotSe7en/dagent-ts/actions/workflows/ci.yml/badge.svg"></a>
+  <img alt="Node" src="https://img.shields.io/badge/node-%3E%3D22.12.0-339933">
+  <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-ESM-3178C6">
+</p>
+
+<p align="center">
+  <a href="#核心特性">核心特性</a> |
+  <a href="#安装">安装</a> |
+  <a href="#快速开始">快速开始</a> |
+  <a href="#扩展点">扩展点</a>
+</p>
+
+**dagent-ts** 是一个面向 **Node.js `>=22.12.0` 原生 ESM + TypeScript** 的轻量、可扩展 Agent Runtime SDK，以 OpenAI 兼容协议直连 vLLM 等私有部署推理引擎为第一优先场景，唯一运行时依赖为 `zod`。
+
+---
 
 ## 核心特性
 
-- **原生 `fetch` + 零依赖 SSE**：提供 `ChatCompletionsProvider`（`/v1/chat/completions`）与无状态 `ResponsesProvider`（`/v1/responses`），支持 `<think>` / `reasoning_content` / `reasoning` 流式提取、Server Prompt Cache 用量统计、首字节前指数退避重试及可选 vLLM `/tokenize` 计数。
-- **工具并发与执行边界**：基于 Zod v4 Schema 的 `defineTool` 工厂、`LocalEnvironment` 安全本地环境（`lstat` / `realpath` 防悬空软链与逃逸、命令拦截、敏感环境变量脱敏、POSIX 进程组超时与取消清理）；批内 `parallelSafe: true` 工具默认并发执行（上限 `8`），非安全工具构筑独占屏障，结果严格保序写回。
-- **审批、交互与断点恢复**：支持批次前置 `ApprovalPolicy`、内置 `createUiTools()`（`ui_confirm` / `ui_text` / `ui_select`，双向兼容进程内 `UiChannel` 与无头 `run.paused` 中断）、`RunCheckpoint` + `pendingBatch` 幂等恢复、串行 `PersistenceSink` 与运行中 `steer()` 插队。
-- **Cache-Aware 上下文管理**：`CacheAwareCompactor` 采用高低水位滞回策略保护 KV Cache 前缀与 `assistant <-> tool` 原子配对，优先截短旧工具回显再按完整轮次归档摘要；超长工具结果可通过 `storeArtifact` 溢出落盘并返回预览。
-- **按需轻量多模态**：内置纯 TypeScript PNG / JPEG / WEBP / GIF 魔数与宽高解析，配合 `InMemoryMediaService`（SHA-256 内容寻址 LRU 与 Checkpoint 媒体导入导出）；仅在需要缩放或转码时按需动态加载可选对等依赖 `sharp`。
-- **独立可选子路径与静态架构守卫**：`dagent-ts/mcp`（`@modelcontextprotocol/client`）、`dagent-ts/skills`（只读 `SKILL.md` 目录扫描与资源读取）、`dagent-ts/testing`；模块边界与零环依赖由 [tests/architecture.test.ts](./tests/architecture.test.ts) 通过 TypeScript AST 自动校验。
+- **原生 HTTP + SSE 模型适配**：`ChatCompletionsProvider`（`/v1/chat/completions`）与无状态 `ResponsesProvider`（`/v1/responses`），支持 `<think>` / `reasoning_content` 流式推理提取、Prompt Cache 用量统计、首字节前重试与可选 vLLM `/tokenize` 计数。
+- **工具并发与工作区安全**：基于 Zod Schema 的 `defineTool`、内置工作区读写/检索/命令工具与路径/命令边界控制；只读工具默认并发执行，写工具串行独占屏障，结果严格保序写回。
+- **审批、人机交互与断点恢复**：支持批次前置审批（`ApprovalPolicy`）、内置 UI 交互工具（`ui_confirm` / `ui_text` / `ui_select`，兼容进程内 `UiChannel` 与无头挂起）、`RunCheckpoint` 幂等恢复、串行持久化（`PersistenceSink`）与运行中 `steer()` 插队。
+- **Cache-Aware 上下文压缩**：`CacheAwareCompactor` 通过高低水位保护 KV Cache 前缀与工具调用配对，超长工具输出自动落盘并返回预览。
+- **按需多模态与生态扩展**：内置轻量图片头解析与内存 LRU（仅在缩放/转码时按需加载 `sharp`），提供开箱即用的 MCP 客户端（`dagent-ts/mcp`）与只读 Skills 扩展（`dagent-ts/skills`）。
 
-## 安装与导出入口
+## 安装
 
 环境要求：Node.js `>=22.12.0`（原生 ESM）。
 
@@ -203,7 +223,7 @@ const runner = createRunner({
 });
 ```
 
-## 核心扩展点
+## 扩展点
 
 SDK 通过清晰接口预留了常见扩展位，可按需替换而无需修改核心运行时：
 
@@ -219,13 +239,13 @@ SDK 通过清晰接口预留了常见扩展位，可按需替换而无需修改�
 | 状态持久化 | `PersistenceSink` | 由宿主按需注入 |
 | 审批策略 | `ApprovalPolicy` | 由宿主按需注入 |
 
-## 开发与校验
+## 开发
 
 ```bash
 pnpm check      # 运行 lint + typecheck + test + build
 pnpm lint       # Biome 检查
 pnpm typecheck  # TypeScript 6.0 类型检查
-pnpm test       # Vitest 单元测试与 AST 架构守卫测试
+pnpm test       # 运行 Vitest 测试
 pnpm build      # 输出 ESM 与类型声明至 dist/
 ```
 
