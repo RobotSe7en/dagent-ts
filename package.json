@@ -1,6 +1,7 @@
 {
 	"name": "dagent-ts",
 	"version": "0.1.0",
+	"description": "Lightweight TypeScript Agent Runtime SDK for OpenAI-compatible & private vLLM deployments",
 	"type": "module",
 	"sideEffects": false,
 	"engines": {
